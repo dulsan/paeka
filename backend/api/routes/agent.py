@@ -8,6 +8,7 @@ POST /api/agent/tools/execute — self-healing tool calling pipeline (legacy, JS
 POST /api/agent/react         — ReAct loop with native function calling (MCP-backed, Phase 1 litmus test)
 POST /api/agent/deep          — deepagents orchestrator (planning + HITL + RAG sub-agent)
 POST /api/agent/deep/resume   — resume an interrupted deep-agent run after HITL approval
+GET  /api/agent/deep/trace/{thread_id} — full message trace for a thread (observability UIs)
 """
 
 from __future__ import annotations
@@ -388,3 +389,45 @@ async def deep_agent_resume(body: DeepResumeRequest, request: Request) -> DeepRe
         interrupted=out.interrupted,
         pending=out.pending,
     )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/agent/deep/trace/{thread_id}  — full message trace for a run
+# ---------------------------------------------------------------------------
+
+class TraceEvent(BaseModel):
+    role: str
+    content: str = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    status: str | None = None
+    tool_calls: list[dict] = Field(default_factory=list)
+
+
+class TraceResponse(BaseModel):
+    thread_id: str
+    events: list[TraceEvent]
+
+
+@router.get("/agent/deep/trace/{thread_id}", response_model=TraceResponse)
+async def deep_agent_trace(thread_id: str, request: Request) -> TraceResponse:
+    """
+    Return the full message trace for a deep-agent thread -- every
+    human/ai/tool message the checkpointer has recorded, not just the
+    final answer. Built for external observability UIs (e.g. an Obsidian
+    side panel) that want to show what the orchestrator actually did:
+    which tools it called, with what arguments, what came back, and any
+    tool-healing retries (a healed failure is just an ordinary
+    status="error" tool message here -- see
+    backend/agent/tool_healing.py).
+
+    Returns an empty ``events`` list (not a 404) for an unrecognised
+    thread_id -- a thread that never ran and a thread with nothing
+    checkpointed yet look the same from here.
+    """
+    orchestrator = getattr(request.app.state, "deep_orchestrator", None)
+    if orchestrator is None:
+        raise HTTPException(status_code=503, detail="Deep orchestrator not available.")
+
+    events = await orchestrator.get_trace(thread_id)
+    return TraceResponse(thread_id=thread_id, events=events)

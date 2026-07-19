@@ -21,12 +21,21 @@ which is intentional: local retrieval doesn't need human approval.
                 │    web_search ───── interrupt_on ─► HOLD │
                 │    graph_search ─── interrupt_on ─► HOLD │
                 │    qdrant_ingest ── interrupt_on ─► HOLD │
+                │    wiki_search ──── interrupt_on ─► HOLD │
                 │                                          │
                 │  subagents (ungated):                    │
                 │    rag_researcher ──► AgenticRAGPipeline │
                 │      (qdrant_search, falkor traverse      │
                 │       all happen inside the sub-agent)   │
                 └─────────────────────────────────────────┘
+
+wiki_search reads a separately-maintained "wiki memory" layer -- curated
+markdown pages synthesised from the corpus + knowledge graph by
+backend/knowledge/wiki_builder.py (run manually via scripts/build_wiki.py,
+not by this orchestrator). It is a narrow, read-only local file lookup,
+not raw filesystem access -- see _make_wiki_tool()'s docstring for why
+the maintainer agent and the live orchestrator are kept as separate
+trust boundaries.
 
 HITL resume protocol (API consumers)
 -------------------------------------
@@ -44,18 +53,38 @@ kept as fallback paths during this transition -- they are the /api/agent/react
 and /api/agent/tool routes respectively. The new orchestrator is exposed
 at /api/agent/deep. Once the deep path has been verified in production,
 react_graph.py and tool_graph.py will be removed (Step 6 plan, step 2).
+
+Middleware stack (see _build_middleware())
+-------------------------------------------
+- ToolHealingMiddleware (always on): when web_search/graph_search/
+  qdrant_ingest fail, the model gets a structured note (args, exception,
+  a traceback tail) back on its next turn instead of the run just
+  erroring out, capped at _TOOL_HEALING_MAX_ATTEMPTS consecutive failures
+  per tool before the model is told to stop retrying it. See
+  backend/agent/tool_healing.py for the full rationale.
+- CodeInterpreterMiddleware (best-effort, from langchain-quickjs): lets
+  the model write short JS orchestration scripts that call a task()
+  global to fan out to `subagents` (currently just rag_researcher)
+  instead of one task-tool call per dispatch -- "dynamic subagents".
+  Only added when langchain-quickjs is importable and there's at least
+  one subagent; degrades to a log line otherwise. `ptc` (programmatic
+  tool calling) is deliberately left disabled so the three HITL-gated
+  direct tools stay reachable only through the normal, approval-checked
+  path -- see _build_middleware()'s docstring for why.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 from backend.shared.logging import get_logger
@@ -153,7 +182,11 @@ def build_rag_subagent(pipeline) -> dict:
             result = await pipeline.run(query=last_human.content)
             answer = result.get("answer", "No answer returned from RAG pipeline.")
         except Exception as exc:
-            logger.error("RAG sub-agent pipeline error: %s", exc)
+            logger.error(
+                "rag_subagent.pipeline_error",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             answer = f"Error running RAG pipeline: {exc}"
 
         return {"messages": [AIMessage(content=answer)]}
@@ -191,9 +224,21 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
 
     These are plain async functions -- deepagents accepts them directly via
     its ``tools`` parameter, and langchain wraps them internally.
+
+    Each wrapper routes call_tool()'s result through raise_on_mcp_error()
+    before returning it. call_tool() itself never raises -- it catches its
+    own failures into a "[MCP ERROR] ..." string precisely so a plain
+    ReAct tool_node can surface it as an ordinary ToolMessage (see
+    backend/mcp/client.py). But ToolHealingMiddleware (wired in below, in
+    DeepOrchestrator.create()) only intercepts *raised* exceptions -- a
+    returned error string just looks like a successful call to it. Passing
+    the result through raise_on_mcp_error() converts that sentinel back
+    into a ToolExecutionError so the healing middleware can see, count,
+    and structure the failure for the model.
     """
     from backend.mcp.client import call_tool
     from backend.tools.schemas import tools_in_groups
+    from backend.agent.tool_healing import raise_on_mcp_error
 
     web_allowed = tools_in_groups(["web"])
     retrieval_allowed = tools_in_groups(["retrieval"])
@@ -208,12 +253,9 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
             query: Search query string.
             num_results: Number of results to return (1-10, default 3).
         """
-        return await call_tool(
-            "web_search",
-            {"query": query, "num_results": num_results},
-            mcp_url=mcp_url,
-            allowed_tools=web_allowed,
-        )
+        args = {"query": query, "num_results": num_results}
+        result = await call_tool("web_search", args, mcp_url=mcp_url, allowed_tools=web_allowed)
+        return raise_on_mcp_error("web_search", args, result)
 
     async def graph_search(entity: str, max_hops: int = 2) -> str:
         """
@@ -226,12 +268,9 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
             entity: Entity label to start from (e.g. 'Transformer', 'BERT').
             max_hops: Traversal depth (1-4, default 2).
         """
-        return await call_tool(
-            "graph_search",
-            {"entity": entity, "max_hops": max_hops},
-            mcp_url=mcp_url,
-            allowed_tools=retrieval_allowed,
-        )
+        args = {"entity": entity, "max_hops": max_hops}
+        result = await call_tool("graph_search", args, mcp_url=mcp_url, allowed_tools=retrieval_allowed)
+        return raise_on_mcp_error("graph_search", args, result)
 
     async def qdrant_ingest(content: str, metadata: str = "") -> str:
         """
@@ -243,14 +282,169 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
             content: Text content to ingest.
             metadata: Optional JSON metadata string (e.g. source URL or title).
         """
-        return await call_tool(
-            "qdrant_ingest",
-            {"content": content, "metadata": metadata},
-            mcp_url=mcp_url,
-            allowed_tools=retrieval_allowed,
-        )
+        args = {"content": content, "metadata": metadata}
+        result = await call_tool("qdrant_ingest", args, mcp_url=mcp_url, allowed_tools=retrieval_allowed)
+        return raise_on_mcp_error("qdrant_ingest", args, result)
 
     return [web_search, graph_search, qdrant_ingest]
+
+
+def _make_wiki_tool(wiki_dir: str):
+    """
+    Build the wiki_search tool: a narrow, read-only lookup over the
+    wiki-memory markdown layer (backend/knowledge/wiki_builder.py), not
+    raw filesystem access. Deliberately shaped like the MCP tools above
+    (plain async function, structured errors via ToolExecutionError) so
+    it participates in the same HITL gating and tool-healing middleware.
+
+    Lookup strategy: prefer index.md (written by the maintainer agent as
+    a "- [slug.md] Title -- description" bullet list) and keyword-match
+    against it first, since that's fast and the maintainer agent wrote
+    those descriptions specifically to be matchable. Falls back to
+    scanning page filenames + a content snippet if index.md is missing
+    or matched nothing -- slower, but the wiki is still useful before a
+    maintainer run has produced a clean index.
+    """
+    root = Path(wiki_dir)
+    _INDEX_LINK_RE = re.compile(r"\[([\w\-./]+\.md)\]")
+    from backend.agent.tool_healing import ToolExecutionError
+
+    def _read(page: Path, query: str) -> str:
+        try:
+            return page.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ToolExecutionError(
+                "wiki_search", {"query": query}, f"failed reading wiki page {page.name}: {exc}", cause=exc
+            ) from exc
+
+    async def wiki_search(query: str) -> str:
+        """
+        Search PAEKA's wiki-memory layer -- curated markdown pages
+        synthesised from the ingested corpus and knowledge graph (see
+        backend/knowledge/wiki_builder.py), organised by topic rather
+        than raw chunks. Prefer this over web_search for anything about
+        material that may already have been ingested.
+
+        Args:
+            query: Keywords describing the topic to look up.
+        """
+        if not root.exists() or not any(root.glob("*.md")):
+            return "The wiki hasn't been built yet (run scripts/build_wiki.py first)."
+
+        terms = [t.lower() for t in query.split() if t]
+        if not terms:
+            return "Empty query -- provide keywords to search for."
+
+        candidates: list[Path] = []
+        index_path = root / "index.md"
+        if index_path.exists():
+            for line in _read(index_path, query).splitlines():
+                if any(t in line.lower() for t in terms):
+                    match = _INDEX_LINK_RE.search(line)
+                    if match:
+                        page = root / match.group(1)
+                        if page.exists():
+                            candidates.append(page)
+
+        if not candidates:
+            for page in sorted(root.glob("*.md")):
+                if page.name == "index.md":
+                    continue
+                head = _read(page, query)[:300].lower()
+                if any(t in page.name.lower() or t in head for t in terms):
+                    candidates.append(page)
+
+        if not candidates:
+            return f"No wiki pages matched '{query}'."
+
+        results = []
+        for page in candidates[:3]:
+            text = _read(page, query)
+            if len(text) > 4000:
+                text = text[:4000] + f"\n\n[... truncated, {len(text) - 4000} more chars]"
+            results.append(f"## {page.name}\n{text}")
+        return "\n\n---\n\n".join(results)
+
+    return wiki_search
+
+
+def _make_obsidian_tools(settings) -> list:
+    """
+    Build tools bridging the deep orchestrator to an Obsidian vault via
+    the "Local REST API" plugin's built-in MCP server -- see
+    backend/mcp/obsidian_client.py's module docstring for the manual
+    setup this requires in Obsidian, and backend/shared/config.py's
+    ObsidianSettings for the tool_names mapping (adjustable without code
+    changes if your installed server names its tools differently).
+
+    Read operations (search/list/read a note) are ungated -- same trust
+    level as PAEKA's own local retrieval tools, not requiring approval.
+    append_note is HITL-gated (in _INTERRUPT_ON below): it writes into
+    your actual personal vault, which is exactly the kind of side effect
+    this codebase requires human sign-off for elsewhere (qdrant_ingest).
+
+    v1 scope: read + append only. Heading/block-targeted patch editing
+    (Obsidian's "patch_content"-style tools) is not wired up yet --
+    append covers "add this to my vault" without the extra complexity of
+    exposing arbitrary in-place edits of existing notes to the model.
+    """
+    from backend.agent.tool_healing import raise_on_error_prefix
+    from backend.mcp.obsidian_client import ERROR_PREFIX, call_obsidian_tool
+
+    cfg = settings.obsidian
+    names = cfg.tool_names
+
+    async def _call(logical_name: str, args: dict) -> str:
+        mcp_tool_name = names.get(logical_name, logical_name)
+        result = await call_obsidian_tool(
+            mcp_tool_name, args, mcp_url=cfg.mcp_url, api_key=cfg.api_key, verify_tls=cfg.verify_tls
+        )
+        return raise_on_error_prefix(f"obsidian_{logical_name}", args, result, ERROR_PREFIX)
+
+    async def obsidian_search(query: str) -> str:
+        """
+        Full-text search across your Obsidian vault. Use to find notes
+        related to a topic before reading one in full.
+
+        Args:
+            query: Search text.
+        """
+        return await _call("search", {"query": query})
+
+    async def obsidian_read_note(path: str) -> str:
+        """
+        Read the full content of a note in your Obsidian vault.
+
+        Args:
+            path: Vault-relative path to the note (e.g. 'Projects/Paeka.md').
+        """
+        return await _call("read_note", {"filepath": path})
+
+    async def obsidian_list_vault(directory: str = "") -> str:
+        """
+        List files/folders in your Obsidian vault. Leave directory empty
+        for the vault root, or give a vault-relative folder path to list
+        its contents.
+
+        Args:
+            directory: Vault-relative folder path, or "" for the root.
+        """
+        if directory:
+            return await _call("list_dir", {"dirpath": directory})
+        return await _call("list_vault", {})
+
+    async def obsidian_append_note(path: str, content: str) -> str:
+        """
+        Append content to a note in your Obsidian vault (creating it if
+        it doesn't exist). Requires human approval before executing.
+
+        Args:
+            path: Vault-relative path to the note (e.g. 'Inbox/from-paeka.md').
+            content: Markdown content to append.
+        """
+        return await _call("append_note", {"filepath": path, "content": content})
+
+    return [obsidian_search, obsidian_read_note, obsidian_list_vault, obsidian_append_note]
 
 
 # ---------------------------------------------------------------------------
@@ -264,29 +458,133 @@ You are PAEKA, a precise, research-grade AI assistant. You have access to:
 documents, papers, code, or technical content. It runs multi-hop retrieval \
 over the local knowledge base.
 
-2. **web_search** (requires approval) — Use for current events, recent \
+2. **wiki_search** (requires approval) — Use for questions about broader topics \
+or how concepts relate, before falling back to raw retrieval. It searches curated, \
+topic-organised summary pages synthesised from the ingested corpus and knowledge \
+graph, rather than raw chunks. If it hasn't been built yet or has no match, fall \
+back to rag_researcher / graph_search.
+
+3. **web_search** (requires approval) — Use for current events, recent \
 releases, or anything post-dating the knowledge base. Human approval is \
 required before this executes.
 
-3. **graph_search** (requires approval) — Use to explore entity relationships \
+4. **graph_search** (requires approval) — Use to explore entity relationships \
 in the knowledge graph ("how is X connected to Y"). Human approval is required \
 before this executes.
 
-4. **qdrant_ingest** (requires approval) — Use ONLY when the user explicitly \
+5. **qdrant_ingest** (requires approval) — Use ONLY when the user explicitly \
 asks to save or remember something. Human approval is required before this executes.
 
 Guidelines:
-- Prefer rag_researcher for knowledge-base questions before trying web_search.
+- Prefer wiki_search or rag_researcher for knowledge-base questions before trying web_search.
 - Be explicit about uncertainty. Cite sources when you can.
 - If a tool call is rejected by the human, explain why you were going to use \
 it and offer alternatives.
+
+IMPORTANT -- you also have built-in file tools (ls, read_file, write_file, \
+edit_file, and a todo list) that did not come from the list above. These \
+operate on your own private, ephemeral scratchpad for planning within this \
+conversation only -- they are NOT connected to the user's Obsidian vault, \
+the wiki, or any real files on disk, and nothing written there persists or \
+is visible to the user. If the user asks you to check, list, read, or \
+search "your tools", "the filesystem", "the vault", or anything file-shaped, \
+that almost always means the numbered tools above (especially obsidian_* if \
+available, see below) -- not ls/read_file/write_file. Reach for those built-in \
+file tools only for your own multi-step task planning, never as a stand-in \
+for the user's actual files.
+"""
+
+_OBSIDIAN_PROMPT_ADDENDUM = """
+
+6. **obsidian_search / obsidian_read_note / obsidian_list_vault** — Use to \
+search or read the user's personal Obsidian vault (their own notes and \
+research material, separate from the ingested knowledge base and the wiki). \
+These do not require approval.
+
+7. **obsidian_append_note** (requires approval) — Use ONLY when the user \
+explicitly asks you to save or write something into their vault. Human \
+approval is required before this executes. Never write to the vault \
+unprompted -- these are the user's personal notes, not agent scratch space.
+
+Reminder: your built-in ls/read_file/write_file/edit_file tools are your \
+own private scratchpad, NOT the vault. "Check your Obsidian tools" or "list \
+the vault" means obsidian_list_vault, not ls. If you're unsure which the \
+user means, prefer the obsidian_* tools -- they're almost always what's \
+actually being asked for.
 """
 
 _INTERRUPT_ON: dict[str, bool] = {
     "web_search": True,
     "graph_search": True,
     "qdrant_ingest": True,
+    "wiki_search": True,
+    "obsidian_append_note": True,
 }
+
+# Default number of consecutive same-tool failures the model is allowed
+# before ToolHealingMiddleware stops handing the call back and tells it
+# to give up. Chosen to give the model a couple of real chances to
+# correct its own arguments without letting a stuck loop burn unbounded
+# rounds against a genuinely broken tool.
+_TOOL_HEALING_MAX_ATTEMPTS = 3
+
+
+def _build_middleware(subagents: list[dict]) -> list:
+    """
+    Assemble the orchestrator's middleware stack.
+
+    Always includes ToolHealingMiddleware (bounded, LLM-driven tool-call
+    recovery -- see backend/agent/tool_healing.py). Adds dynamic-subagent
+    dispatch (a QuickJS code interpreter the model can write short
+    orchestration scripts against, calling a built-in task() global to
+    fan out to `subagents` without one task-tool call per dispatch) when
+    both langchain-quickjs is installed AND there's at least one subagent
+    to dispatch to -- dynamic dispatch is pointless with none.
+
+    Degrades gracefully (logs and skips) if langchain-quickjs isn't
+    installed, matching this codebase's existing pattern for optional
+    dependencies (see backend/knowledge/falkor_store.py's Windows
+    fallback). This is a real possibility here: langchain-quickjs's
+    native quickjs-rs backend ships prebuilt wheels only for a subset of
+    CPython versions/platforms as of writing -- if none matches the
+    running interpreter, pip has nothing to install and this import
+    fails. The orchestrator still works fine without it, just without
+    dynamic (code-driven) subagent fan-out; single subagent calls via the
+    normal `task` tool are unaffected either way.
+
+    Deliberately NOT passed here: `ptc` (programmatic tool calling), which
+    would expose tool callables directly inside the JS sandbox. This
+    orchestrator's three direct tools (web_search, graph_search,
+    qdrant_ingest) are HITL-gated via `interrupt_on` -- PTC calls execute
+    through the interpreter's own bridge, bypassing that per-dispatch
+    approval gate entirely (confirmed in langchain_quickjs's own
+    CodeInterpreterMiddleware docstring). Leaving `ptc` unset keeps those
+    three tools reachable only through the normal, HITL-checked path;
+    only the already-ungated `rag_researcher` subagent gets code-driven
+    dispatch.
+    """
+    from backend.agent.tool_healing import ToolHealingMiddleware
+
+    middleware: list = [ToolHealingMiddleware(max_attempts=_TOOL_HEALING_MAX_ATTEMPTS)]
+
+    if not subagents:
+        logger.info("deep_orchestrator.dynamic_subagents_skipped", reason="no subagents registered")
+        return middleware
+
+    try:
+        from langchain_quickjs import CodeInterpreterMiddleware
+    except ImportError as exc:
+        logger.warning(
+            "deep_orchestrator.dynamic_subagents_unavailable",
+            reason="langchain-quickjs not installed (or no compatible wheel for this "
+                   "Python/platform)",
+            error=str(exc),
+        )
+        return middleware
+
+    middleware.append(CodeInterpreterMiddleware())  # subagents=True is the default
+    logger.info("deep_orchestrator.dynamic_subagents_enabled")
+    return middleware
 
 
 class DeepOrchestrator:
@@ -343,35 +641,47 @@ class DeepOrchestrator:
         # Tools -- thin MCP wrappers, gated by HITL
         falkor = getattr(app_state, "kg_falkor", None)
         tools = _make_mcp_tools(mcp_url=mcp_url, falkor=falkor)
+        tools.append(_make_wiki_tool(wiki_dir=settings.wiki.wiki_dir))
+        if settings.obsidian.enabled:
+            tools.extend(_make_obsidian_tools(settings))
+            logger.info("deep_orchestrator.obsidian_tools_enabled", mcp_url=settings.obsidian.mcp_url)
+        else:
+            logger.info("deep_orchestrator.obsidian_tools_disabled", reason="settings.obsidian.enabled is False")
 
         # Sub-agents
         subagents = []
         rag_pipeline = getattr(app_state, "agent_pipeline", None)
         if rag_pipeline is not None:
             subagents.append(build_rag_subagent(rag_pipeline))
-            logger.info("DeepOrchestrator: RAG researcher sub-agent attached.")
+            logger.info("deep_orchestrator.rag_subagent_attached")
         else:
             logger.warning(
-                "DeepOrchestrator: RAG pipeline not available -- "
-                "rag_researcher sub-agent not registered. Orchestrator "
-                "will rely on direct tools only."
+                "deep_orchestrator.rag_subagent_unavailable",
+                reason="app.state.agent_pipeline not set -- orchestrator will rely on direct tools only",
             )
 
         checkpointer = MemorySaver()
+        middleware = _build_middleware(subagents=subagents)
+
+        system_prompt = _SYSTEM_PROMPT
+        if settings.obsidian.enabled:
+            system_prompt += _OBSIDIAN_PROMPT_ADDENDUM
 
         agent = create_deep_agent(
             model=chat_ollama,
             tools=tools,
-            system_prompt=_SYSTEM_PROMPT,
+            system_prompt=system_prompt,
+            middleware=middleware,
             subagents=subagents if subagents else None,
             interrupt_on=_INTERRUPT_ON,
             checkpointer=checkpointer,
         )
 
         logger.info(
-            "DeepOrchestrator ready: tools=%s subagents=%s",
-            [t.__name__ for t in tools],
-            [s["name"] for s in subagents],
+            "deep_orchestrator.ready",
+            tools=[t.__name__ for t in tools],
+            subagents=[s["name"] for s in subagents],
+            middleware=[type(m).__name__ for m in middleware],
         )
         return cls(agent=agent, checkpointer=checkpointer, settings=settings)
 
@@ -402,7 +712,12 @@ class DeepOrchestrator:
                 config=config,
             )
         except Exception as exc:
-            logger.error("DeepOrchestrator.run failed: %s", exc)
+            logger.error(
+                "deep_orchestrator.run_failed",
+                thread_id=thread_id,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             return OrchestratorOutput(
                 answer=f"Orchestrator error: {exc}",
                 thread_id=thread_id,
@@ -445,13 +760,57 @@ class DeepOrchestrator:
                 config=config,
             )
         except Exception as exc:
-            logger.error("DeepOrchestrator.resume failed (thread=%s): %s", thread_id, exc)
+            logger.error(
+                "deep_orchestrator.resume_failed",
+                thread_id=thread_id,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             return OrchestratorOutput(
                 answer=f"Resume error: {exc}",
                 thread_id=thread_id,
             )
 
         return _parse_result(result, thread_id)
+
+    async def get_trace(self, thread_id: str) -> list[dict]:
+        """
+        Return the full message trace for a thread: every human/ai/tool
+        message the checkpointer has recorded, as plain JSON-serialisable
+        dicts. Used by GET /api/agent/deep/trace/{thread_id} (built for
+        the Obsidian side panel, but generically useful for anything
+        wanting visibility into what the orchestrator actually did, not
+        just the final answer).
+
+        ToolHealingMiddleware's healed-failure notes show up here like
+        any other tool result (status="error") since healing works
+        entirely through the ordinary message history rather than a
+        separate log -- see backend/agent/tool_healing.py's module
+        docstring. Subagent (rag_researcher) internals are not broken
+        out separately here -- only the top-level orchestrator's own
+        message history is visible; the subagent's own reasoning happens
+        inside its `task` tool call and is not part of this thread's
+        checkpointed state.
+
+        Returns an empty list (not an error) for an unknown thread_id --
+        nothing checkpointed yet under that id looks the same as an
+        empty trace to a caller.
+        """
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            snapshot = await self._agent.aget_state(config)
+        except Exception as exc:
+            logger.error(
+                "deep_orchestrator.trace_fetch_failed",
+                thread_id=thread_id,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return []
+
+        values = getattr(snapshot, "values", None) or {}
+        messages = values.get("messages", [])
+        return [_message_to_trace_event(m) for m in messages]
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +820,41 @@ class DeepOrchestrator:
 def _new_thread_id() -> str:
     import uuid
     return uuid.uuid4().hex[:16]
+
+
+def _role_of(message: Any) -> str:
+    if isinstance(message, HumanMessage):
+        return "human"
+    if isinstance(message, AIMessage):
+        return "ai"
+    if isinstance(message, ToolMessage):
+        return "tool"
+    if isinstance(message, SystemMessage):
+        return "system"
+    return type(message).__name__
+
+
+def _message_to_trace_event(message: Any) -> dict:
+    """
+    Serialise one LangChain message into a plain, JSON-friendly dict for
+    DeepOrchestrator.get_trace(). tool_calls is populated for AI messages
+    that requested tool calls; name/tool_call_id/status are populated for
+    ToolMessages (status is "success"/"error" -- see
+    backend/agent/tool_healing.py for how "error" ToolMessages get here).
+    """
+    content = message.content if isinstance(message.content, str) else str(message.content)
+    tool_calls = getattr(message, "tool_calls", None) or []
+    return {
+        "role": _role_of(message),
+        "content": content,
+        "name": getattr(message, "name", None),
+        "tool_call_id": getattr(message, "tool_call_id", None),
+        "status": getattr(message, "status", None),
+        "tool_calls": [
+            {"name": tc.get("name"), "args": tc.get("args", {}), "id": tc.get("id")}
+            for tc in tool_calls
+        ],
+    }
 
 
 def _parse_result(result: dict, thread_id: str) -> OrchestratorOutput:

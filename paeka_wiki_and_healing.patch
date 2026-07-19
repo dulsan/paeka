@@ -1,0 +1,1901 @@
+# =============================================================================
+# PAEKA — dynamic subagents, tool-healing middleware, and wiki-memory layer
+# =============================================================================
+#
+# This patch assumes you have NOT already downloaded the individual files
+# from the chat — apply it directly to a clean clone of the repo instead.
+#
+# WHAT'S IN THIS PATCH
+#   Modified:
+#     backend/agent/deep_orchestrator.py   dynamic subagents (CodeInterpreterMiddleware),
+#                                           tool-healing wiring, wiki_search tool,
+#                                           structured (non-%-style) logging
+#     backend/shared/config.py             new WikiSettings block
+#     pyproject.toml                       deepagents[quickjs] extra
+#   New:
+#     backend/agent/tool_healing.py        ToolHealingMiddleware + ToolExecutionError
+#     backend/knowledge/wiki_builder.py    offline wiki-memory maintainer agent
+#     scripts/build_wiki.py                CLI trigger for the above
+#     tests/unit/test_tool_healing.py
+#     tests/unit/test_deep_orchestrator.py
+#     tests/unit/test_wiki_builder.py
+#
+# HOW TO APPLY
+#   1. From the ROOT of a clean paeka checkout (same commit this was
+#      generated against — see "index <hash>" lines below; if those don't
+#      match your HEAD, `git apply` will refuse rather than silently
+#      mis-patch):
+#
+#        git apply --check paeka_wiki_and_healing.patch   # dry run first
+#        git apply paeka_wiki_and_healing.patch
+#
+#   2. If --check reports conflicts (e.g. you've since edited
+#      deep_orchestrator.py yourself), try 3-way merge instead:
+#
+#        git apply --3way paeka_wiki_and_healing.patch
+#
+#   3. This is a working-tree patch, not a commit — review with
+#      `git status` / `git diff --cached` (after `git add`) and commit
+#      yourself once you're happy with it.
+#
+# AFTER APPLYING — things I could NOT do from this sandbox
+#   - `uv sync` / `uv lock`: pyproject.toml now depends on
+#     deepagents[quickjs]>=0.6.12 but uv.lock was not regenerated. Run
+#     `uv sync` to pull in langchain-quickjs and update the lockfile.
+#   - langchain-quickjs's native backend (quickjs-rs) only ships prebuilt
+#     wheels for a subset of CPython versions/platforms as of writing —
+#     if `uv sync` can't find one for your interpreter, dynamic subagent
+#     dispatch will log a warning and degrade gracefully at runtime
+#     rather than crash (see _build_middleware() in deep_orchestrator.py),
+#     but you won't get that feature until a compatible wheel exists.
+#   - `scripts/build_wiki.py` has not been run against a live corpus —
+#     verified via unit tests + a wiring smoke test with a real (but
+#     unconnected) ChatOllama instance, not a full end-to-end run against
+#     your actual Ollama server and ingested documents. Run it once
+#     manually and skim the output before relying on wiki_search.
+#
+# TEST STATUS (this sandbox, ad hoc venv, not your pinned uv.lock)
+#   50/50 new tests passing (test_tool_healing.py, test_deep_orchestrator.py,
+#   test_wiki_builder.py). Full existing suite run for regressions; the only
+#   failures were pre-existing environment/version gaps unrelated to this
+#   diff (see chat for details), not caused by these changes.
+# =============================================================================
+
+diff --git a/backend/agent/deep_orchestrator.py b/backend/agent/deep_orchestrator.py
+index 4f12fc4..4dfca70 100644
+--- a/backend/agent/deep_orchestrator.py
++++ b/backend/agent/deep_orchestrator.py
+@@ -21,6 +21,7 @@ which is intentional: local retrieval doesn't need human approval.
+                 │    web_search ───── interrupt_on ─► HOLD │
+                 │    graph_search ─── interrupt_on ─► HOLD │
+                 │    qdrant_ingest ── interrupt_on ─► HOLD │
++                │    wiki_search ──── interrupt_on ─► HOLD │
+                 │                                          │
+                 │  subagents (ungated):                    │
+                 │    rag_researcher ──► AgenticRAGPipeline │
+@@ -28,6 +29,14 @@ which is intentional: local retrieval doesn't need human approval.
+                 │       all happen inside the sub-agent)   │
+                 └─────────────────────────────────────────┘
+ 
++wiki_search reads a separately-maintained "wiki memory" layer -- curated
++markdown pages synthesised from the corpus + knowledge graph by
++backend/knowledge/wiki_builder.py (run manually via scripts/build_wiki.py,
++not by this orchestrator). It is a narrow, read-only local file lookup,
++not raw filesystem access -- see _make_wiki_tool()'s docstring for why
++the maintainer agent and the live orchestrator are kept as separate
++trust boundaries.
++
+ HITL resume protocol (API consumers)
+ -------------------------------------
+ 1. POST /api/agent/deep  → may return {"interrupted": true,
+@@ -44,12 +53,32 @@ kept as fallback paths during this transition -- they are the /api/agent/react
+ and /api/agent/tool routes respectively. The new orchestrator is exposed
+ at /api/agent/deep. Once the deep path has been verified in production,
+ react_graph.py and tool_graph.py will be removed (Step 6 plan, step 2).
++
++Middleware stack (see _build_middleware())
++-------------------------------------------
++- ToolHealingMiddleware (always on): when web_search/graph_search/
++  qdrant_ingest fail, the model gets a structured note (args, exception,
++  a traceback tail) back on its next turn instead of the run just
++  erroring out, capped at _TOOL_HEALING_MAX_ATTEMPTS consecutive failures
++  per tool before the model is told to stop retrying it. See
++  backend/agent/tool_healing.py for the full rationale.
++- CodeInterpreterMiddleware (best-effort, from langchain-quickjs): lets
++  the model write short JS orchestration scripts that call a task()
++  global to fan out to `subagents` (currently just rag_researcher)
++  instead of one task-tool call per dispatch -- "dynamic subagents".
++  Only added when langchain-quickjs is importable and there's at least
++  one subagent; degrades to a log line otherwise. `ptc` (programmatic
++  tool calling) is deliberately left disabled so the three HITL-gated
++  direct tools stay reachable only through the normal, approval-checked
++  path -- see _build_middleware()'s docstring for why.
+ """
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import logging
++import re
++from pathlib import Path
+ from typing import Any
+ 
+ from langgraph.checkpoint.memory import MemorySaver
+@@ -153,7 +182,11 @@ def build_rag_subagent(pipeline) -> dict:
+             result = await pipeline.run(query=last_human.content)
+             answer = result.get("answer", "No answer returned from RAG pipeline.")
+         except Exception as exc:
+-            logger.error("RAG sub-agent pipeline error: %s", exc)
++            logger.error(
++                "rag_subagent.pipeline_error",
++                error_type=type(exc).__name__,
++                error=str(exc),
++            )
+             answer = f"Error running RAG pipeline: {exc}"
+ 
+         return {"messages": [AIMessage(content=answer)]}
+@@ -191,9 +224,21 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
+ 
+     These are plain async functions -- deepagents accepts them directly via
+     its ``tools`` parameter, and langchain wraps them internally.
++
++    Each wrapper routes call_tool()'s result through raise_on_mcp_error()
++    before returning it. call_tool() itself never raises -- it catches its
++    own failures into a "[MCP ERROR] ..." string precisely so a plain
++    ReAct tool_node can surface it as an ordinary ToolMessage (see
++    backend/mcp/client.py). But ToolHealingMiddleware (wired in below, in
++    DeepOrchestrator.create()) only intercepts *raised* exceptions -- a
++    returned error string just looks like a successful call to it. Passing
++    the result through raise_on_mcp_error() converts that sentinel back
++    into a ToolExecutionError so the healing middleware can see, count,
++    and structure the failure for the model.
+     """
+     from backend.mcp.client import call_tool
+     from backend.tools.schemas import tools_in_groups
++    from backend.agent.tool_healing import raise_on_mcp_error
+ 
+     web_allowed = tools_in_groups(["web"])
+     retrieval_allowed = tools_in_groups(["retrieval"])
+@@ -208,12 +253,9 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
+             query: Search query string.
+             num_results: Number of results to return (1-10, default 3).
+         """
+-        return await call_tool(
+-            "web_search",
+-            {"query": query, "num_results": num_results},
+-            mcp_url=mcp_url,
+-            allowed_tools=web_allowed,
+-        )
++        args = {"query": query, "num_results": num_results}
++        result = await call_tool("web_search", args, mcp_url=mcp_url, allowed_tools=web_allowed)
++        return raise_on_mcp_error("web_search", args, result)
+ 
+     async def graph_search(entity: str, max_hops: int = 2) -> str:
+         """
+@@ -226,12 +268,9 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
+             entity: Entity label to start from (e.g. 'Transformer', 'BERT').
+             max_hops: Traversal depth (1-4, default 2).
+         """
+-        return await call_tool(
+-            "graph_search",
+-            {"entity": entity, "max_hops": max_hops},
+-            mcp_url=mcp_url,
+-            allowed_tools=retrieval_allowed,
+-        )
++        args = {"entity": entity, "max_hops": max_hops}
++        result = await call_tool("graph_search", args, mcp_url=mcp_url, allowed_tools=retrieval_allowed)
++        return raise_on_mcp_error("graph_search", args, result)
+ 
+     async def qdrant_ingest(content: str, metadata: str = "") -> str:
+         """
+@@ -243,16 +282,92 @@ def _make_mcp_tools(mcp_url: str, falkor=None) -> list:
+             content: Text content to ingest.
+             metadata: Optional JSON metadata string (e.g. source URL or title).
+         """
+-        return await call_tool(
+-            "qdrant_ingest",
+-            {"content": content, "metadata": metadata},
+-            mcp_url=mcp_url,
+-            allowed_tools=retrieval_allowed,
+-        )
++        args = {"content": content, "metadata": metadata}
++        result = await call_tool("qdrant_ingest", args, mcp_url=mcp_url, allowed_tools=retrieval_allowed)
++        return raise_on_mcp_error("qdrant_ingest", args, result)
+ 
+     return [web_search, graph_search, qdrant_ingest]
+ 
+ 
++def _make_wiki_tool(wiki_dir: str):
++    """
++    Build the wiki_search tool: a narrow, read-only lookup over the
++    wiki-memory markdown layer (backend/knowledge/wiki_builder.py), not
++    raw filesystem access. Deliberately shaped like the MCP tools above
++    (plain async function, structured errors via ToolExecutionError) so
++    it participates in the same HITL gating and tool-healing middleware.
++
++    Lookup strategy: prefer index.md (written by the maintainer agent as
++    a "- [slug.md] Title -- description" bullet list) and keyword-match
++    against it first, since that's fast and the maintainer agent wrote
++    those descriptions specifically to be matchable. Falls back to
++    scanning page filenames + a content snippet if index.md is missing
++    or matched nothing -- slower, but the wiki is still useful before a
++    maintainer run has produced a clean index.
++    """
++    root = Path(wiki_dir)
++    _INDEX_LINK_RE = re.compile(r"\[([\w\-./]+\.md)\]")
++    from backend.agent.tool_healing import ToolExecutionError
++
++    def _read(page: Path, query: str) -> str:
++        try:
++            return page.read_text(encoding="utf-8", errors="replace")
++        except OSError as exc:
++            raise ToolExecutionError(
++                "wiki_search", {"query": query}, f"failed reading wiki page {page.name}: {exc}", cause=exc
++            ) from exc
++
++    async def wiki_search(query: str) -> str:
++        """
++        Search PAEKA's wiki-memory layer -- curated markdown pages
++        synthesised from the ingested corpus and knowledge graph (see
++        backend/knowledge/wiki_builder.py), organised by topic rather
++        than raw chunks. Prefer this over web_search for anything about
++        material that may already have been ingested.
++
++        Args:
++            query: Keywords describing the topic to look up.
++        """
++        if not root.exists() or not any(root.glob("*.md")):
++            return "The wiki hasn't been built yet (run scripts/build_wiki.py first)."
++
++        terms = [t.lower() for t in query.split() if t]
++        if not terms:
++            return "Empty query -- provide keywords to search for."
++
++        candidates: list[Path] = []
++        index_path = root / "index.md"
++        if index_path.exists():
++            for line in _read(index_path, query).splitlines():
++                if any(t in line.lower() for t in terms):
++                    match = _INDEX_LINK_RE.search(line)
++                    if match:
++                        page = root / match.group(1)
++                        if page.exists():
++                            candidates.append(page)
++
++        if not candidates:
++            for page in sorted(root.glob("*.md")):
++                if page.name == "index.md":
++                    continue
++                head = _read(page, query)[:300].lower()
++                if any(t in page.name.lower() or t in head for t in terms):
++                    candidates.append(page)
++
++        if not candidates:
++            return f"No wiki pages matched '{query}'."
++
++        results = []
++        for page in candidates[:3]:
++            text = _read(page, query)
++            if len(text) > 4000:
++                text = text[:4000] + f"\n\n[... truncated, {len(text) - 4000} more chars]"
++            results.append(f"## {page.name}\n{text}")
++        return "\n\n---\n\n".join(results)
++
++    return wiki_search
++
++
+ # ---------------------------------------------------------------------------
+ # DeepOrchestrator
+ # ---------------------------------------------------------------------------
+@@ -264,19 +379,25 @@ You are PAEKA, a precise, research-grade AI assistant. You have access to:
+ documents, papers, code, or technical content. It runs multi-hop retrieval \
+ over the local knowledge base.
+ 
+-2. **web_search** (requires approval) — Use for current events, recent \
++2. **wiki_search** (requires approval) — Use for questions about broader topics \
++or how concepts relate, before falling back to raw retrieval. It searches curated, \
++topic-organised summary pages synthesised from the ingested corpus and knowledge \
++graph, rather than raw chunks. If it hasn't been built yet or has no match, fall \
++back to rag_researcher / graph_search.
++
++3. **web_search** (requires approval) — Use for current events, recent \
+ releases, or anything post-dating the knowledge base. Human approval is \
+ required before this executes.
+ 
+-3. **graph_search** (requires approval) — Use to explore entity relationships \
++4. **graph_search** (requires approval) — Use to explore entity relationships \
+ in the knowledge graph ("how is X connected to Y"). Human approval is required \
+ before this executes.
+ 
+-4. **qdrant_ingest** (requires approval) — Use ONLY when the user explicitly \
++5. **qdrant_ingest** (requires approval) — Use ONLY when the user explicitly \
+ asks to save or remember something. Human approval is required before this executes.
+ 
+ Guidelines:
+-- Prefer rag_researcher for knowledge-base questions before trying web_search.
++- Prefer wiki_search or rag_researcher for knowledge-base questions before trying web_search.
+ - Be explicit about uncertainty. Cite sources when you can.
+ - If a tool call is rejected by the human, explain why you were going to use \
+ it and offer alternatives.
+@@ -286,8 +407,74 @@ _INTERRUPT_ON: dict[str, bool] = {
+     "web_search": True,
+     "graph_search": True,
+     "qdrant_ingest": True,
++    "wiki_search": True,
+ }
+ 
++# Default number of consecutive same-tool failures the model is allowed
++# before ToolHealingMiddleware stops handing the call back and tells it
++# to give up. Chosen to give the model a couple of real chances to
++# correct its own arguments without letting a stuck loop burn unbounded
++# rounds against a genuinely broken tool.
++_TOOL_HEALING_MAX_ATTEMPTS = 3
++
++
++def _build_middleware(subagents: list[dict]) -> list:
++    """
++    Assemble the orchestrator's middleware stack.
++
++    Always includes ToolHealingMiddleware (bounded, LLM-driven tool-call
++    recovery -- see backend/agent/tool_healing.py). Adds dynamic-subagent
++    dispatch (a QuickJS code interpreter the model can write short
++    orchestration scripts against, calling a built-in task() global to
++    fan out to `subagents` without one task-tool call per dispatch) when
++    both langchain-quickjs is installed AND there's at least one subagent
++    to dispatch to -- dynamic dispatch is pointless with none.
++
++    Degrades gracefully (logs and skips) if langchain-quickjs isn't
++    installed, matching this codebase's existing pattern for optional
++    dependencies (see backend/knowledge/falkor_store.py's Windows
++    fallback). This is a real possibility here: langchain-quickjs's
++    native quickjs-rs backend ships prebuilt wheels only for a subset of
++    CPython versions/platforms as of writing -- if none matches the
++    running interpreter, pip has nothing to install and this import
++    fails. The orchestrator still works fine without it, just without
++    dynamic (code-driven) subagent fan-out; single subagent calls via the
++    normal `task` tool are unaffected either way.
++
++    Deliberately NOT passed here: `ptc` (programmatic tool calling), which
++    would expose tool callables directly inside the JS sandbox. This
++    orchestrator's three direct tools (web_search, graph_search,
++    qdrant_ingest) are HITL-gated via `interrupt_on` -- PTC calls execute
++    through the interpreter's own bridge, bypassing that per-dispatch
++    approval gate entirely (confirmed in langchain_quickjs's own
++    CodeInterpreterMiddleware docstring). Leaving `ptc` unset keeps those
++    three tools reachable only through the normal, HITL-checked path;
++    only the already-ungated `rag_researcher` subagent gets code-driven
++    dispatch.
++    """
++    from backend.agent.tool_healing import ToolHealingMiddleware
++
++    middleware: list = [ToolHealingMiddleware(max_attempts=_TOOL_HEALING_MAX_ATTEMPTS)]
++
++    if not subagents:
++        logger.info("deep_orchestrator.dynamic_subagents_skipped", reason="no subagents registered")
++        return middleware
++
++    try:
++        from langchain_quickjs import CodeInterpreterMiddleware
++    except ImportError as exc:
++        logger.warning(
++            "deep_orchestrator.dynamic_subagents_unavailable",
++            reason="langchain-quickjs not installed (or no compatible wheel for this "
++                   "Python/platform)",
++            error=str(exc),
++        )
++        return middleware
++
++    middleware.append(CodeInterpreterMiddleware())  # subagents=True is the default
++    logger.info("deep_orchestrator.dynamic_subagents_enabled")
++    return middleware
++
+ 
+ class DeepOrchestrator:
+     """
+@@ -343,35 +530,38 @@ class DeepOrchestrator:
+         # Tools -- thin MCP wrappers, gated by HITL
+         falkor = getattr(app_state, "kg_falkor", None)
+         tools = _make_mcp_tools(mcp_url=mcp_url, falkor=falkor)
++        tools.append(_make_wiki_tool(wiki_dir=settings.wiki.wiki_dir))
+ 
+         # Sub-agents
+         subagents = []
+         rag_pipeline = getattr(app_state, "agent_pipeline", None)
+         if rag_pipeline is not None:
+             subagents.append(build_rag_subagent(rag_pipeline))
+-            logger.info("DeepOrchestrator: RAG researcher sub-agent attached.")
++            logger.info("deep_orchestrator.rag_subagent_attached")
+         else:
+             logger.warning(
+-                "DeepOrchestrator: RAG pipeline not available -- "
+-                "rag_researcher sub-agent not registered. Orchestrator "
+-                "will rely on direct tools only."
++                "deep_orchestrator.rag_subagent_unavailable",
++                reason="app.state.agent_pipeline not set -- orchestrator will rely on direct tools only",
+             )
+ 
+         checkpointer = MemorySaver()
++        middleware = _build_middleware(subagents=subagents)
+ 
+         agent = create_deep_agent(
+             model=chat_ollama,
+             tools=tools,
+             system_prompt=_SYSTEM_PROMPT,
++            middleware=middleware,
+             subagents=subagents if subagents else None,
+             interrupt_on=_INTERRUPT_ON,
+             checkpointer=checkpointer,
+         )
+ 
+         logger.info(
+-            "DeepOrchestrator ready: tools=%s subagents=%s",
+-            [t.__name__ for t in tools],
+-            [s["name"] for s in subagents],
++            "deep_orchestrator.ready",
++            tools=[t.__name__ for t in tools],
++            subagents=[s["name"] for s in subagents],
++            middleware=[type(m).__name__ for m in middleware],
+         )
+         return cls(agent=agent, checkpointer=checkpointer, settings=settings)
+ 
+@@ -402,7 +592,12 @@ class DeepOrchestrator:
+                 config=config,
+             )
+         except Exception as exc:
+-            logger.error("DeepOrchestrator.run failed: %s", exc)
++            logger.error(
++                "deep_orchestrator.run_failed",
++                thread_id=thread_id,
++                error_type=type(exc).__name__,
++                error=str(exc),
++            )
+             return OrchestratorOutput(
+                 answer=f"Orchestrator error: {exc}",
+                 thread_id=thread_id,
+@@ -445,7 +640,12 @@ class DeepOrchestrator:
+                 config=config,
+             )
+         except Exception as exc:
+-            logger.error("DeepOrchestrator.resume failed (thread=%s): %s", thread_id, exc)
++            logger.error(
++                "deep_orchestrator.resume_failed",
++                thread_id=thread_id,
++                error_type=type(exc).__name__,
++                error=str(exc),
++            )
+             return OrchestratorOutput(
+                 answer=f"Resume error: {exc}",
+                 thread_id=thread_id,
+diff --git a/backend/agent/tool_healing.py b/backend/agent/tool_healing.py
+new file mode 100644
+index 0000000..652fecc
+--- /dev/null
++++ b/backend/agent/tool_healing.py
+@@ -0,0 +1,321 @@
++"""
++backend/agent/tool_healing.py
++==============================
++Bounded, LLM-driven tool-call healing for the deep-agent graph.
++
++Philosophy
++----------
++When a tool call fails, the failure is turned into a structured ToolMessage
++(tool name, args, exception type/message, a traceback tail) and handed
++straight back to the model on its *next* turn -- the model decides how to
++recover (fix its arguments, pick a different tool, or give up), rather than
++this middleware blindly re-invoking the same call.
++
++This is a deliberate contrast with langchain.agents.middleware's built-in
++ToolRetryMiddleware, which retries the *same* arguments several times with
++backoff before ever showing the model anything -- the right shape for a
++transient network blip, but the wrong shape for "the model passed a bad
++argument": retrying identical bad arguments just fails identically. Here,
++each model-issued tool call gets exactly one execution attempt; "attempts"
++means "how many times the model itself has retried this tool in a row".
++
++To keep a stuck model from looping on a broken tool forever, failures are
++counted by scanning the trailing run of same-tool ToolMessages with
++status="error" already sitting in the conversation history -- no separate
++counter/state schema needed, since LangGraph already persists that message
++list across turns via the checkpointer. Once that count reaches
++max_attempts, further calls to that tool are short-circuited (not executed
++again) with a terminal message telling the model to stop retrying it this
++turn.
++
++Wiring
++------
++LangChain's ToolCallRequest / wrap_tool_call middleware hook only sees a
++tool call as "failed" when the tool callable *raises*. Several tools in
++this codebase (backend/mcp/client.py::call_tool) intentionally swallow
++their own exceptions into "[MCP ERROR] ..." return strings instead of
++raising, precisely so a plain ReAct loop can surface the error as a normal
++tool result. That convention now needs one adapter for this middleware to
++be able to see the failure at all: pass every such string through
++raise_on_mcp_error() before returning it from a tool callable (see
++backend/agent/deep_orchestrator.py's _make_mcp_tools() for the pattern) --
++it's a no-op on success and raises ToolExecutionError on the sentinel.
++
++    from backend.agent.tool_healing import ToolHealingMiddleware, raise_on_mcp_error
++
++    async def my_tool(query: str) -> str:
++        result = await call_tool("my_tool", {"query": query}, ...)
++        return raise_on_mcp_error("my_tool", {"query": query}, result)
++
++    agent = create_deep_agent(
++        ...,
++        middleware=[ToolHealingMiddleware(max_attempts=3), ...],
++    )
++"""
++
++from __future__ import annotations
++
++import traceback
++from typing import Any, Awaitable, Callable
++
++from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
++from langchain_core.messages import ToolMessage
++from langgraph.types import Command
++
++from backend.shared.logging import get_logger
++
++logger = get_logger(__name__)
++
++# Truncation budgets for the traceback tail included in the note handed
++# back to the model -- enough to show where/why it failed without
++# flooding context with the full frame stack on deeply nested failures.
++_TRACEBACK_TAIL_LINES = 12
++_TRACEBACK_TAIL_CHARS = 1500
++
++
++class ToolExecutionError(RuntimeError):
++    """
++    Raised by a tool callable to signal a healable failure.
++
++    Carries the tool name and call arguments alongside the underlying
++    cause so ToolHealingMiddleware can build a structured note for the
++    model without having to re-derive context from a bare exception
++    message.
++    """
++
++    def __init__(
++        self,
++        tool_name: str,
++        call_args: dict[str, Any],
++        message: str,
++        cause: BaseException | None = None,
++    ) -> None:
++        super().__init__(message)
++        self.tool_name = tool_name
++        # Named call_args, not args -- BaseException already owns `.args`
++        # (the tuple of constructor positional arguments); shadowing it
++        # with our own dict silently breaks anything relying on the
++        # standard exception `.args` tuple (e.g. str(exc) formatting,
++        # pickling, some traceback tooling).
++        self.call_args = call_args
++        self.cause = cause
++
++
++def raise_on_mcp_error(tool_name: str, args: dict[str, Any], result: str) -> str:
++    """
++    Convert backend.mcp.client.call_tool()'s "[MCP ERROR] ..." sentinel
++    strings into a raised ToolExecutionError.
++
++    call_tool() catches its own exceptions and returns an error string so
++    a plain ReAct tool_node can surface it as a normal ToolMessage -- but
++    that means no exception ever reaches ToolHealingMiddleware's
++    wrap_tool_call, which only intercepts raises. Route every call_tool()
++    result through this before returning it from a deep-agent tool
++    callable. Returns the result unchanged on success (no-op).
++    """
++    if isinstance(result, str) and result.startswith("[MCP ERROR]"):
++        raise ToolExecutionError(tool_name, args, result)
++    return result
++
++
++def _format_traceback_tail(exc: BaseException) -> str:
++    """
++    Last few lines of the traceback -- enough for the model to see the
++    proximate cause without drowning its context in the full frame stack.
++    """
++    lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
++    tail = "".join(lines[-_TRACEBACK_TAIL_LINES:])
++    if len(tail) > _TRACEBACK_TAIL_CHARS:
++        tail = "...\n" + tail[-_TRACEBACK_TAIL_CHARS:]
++    return tail.rstrip()
++
++
++def _consecutive_failures(messages: list[Any], tool_name: str) -> int:
++    """
++    Count the trailing run of status="error" ToolMessages for tool_name.
++
++    Scans backward from the most recent message. A successful call to
++    this tool resets the streak (stops the scan); messages belonging to
++    *other* tools are simply not counted (not a reset) since they don't
++    bear on whether this tool is stuck failing.
++    """
++    matching = [
++        m for m in messages
++        if isinstance(m, ToolMessage) and getattr(m, "name", None) == tool_name
++    ]
++    count = 0
++    for m in reversed(matching):
++        if getattr(m, "status", None) == "error":
++            count += 1
++        else:
++            break
++    return count
++
++
++def _budget_exhausted_message(tool_name: str, max_attempts: int) -> str:
++    return (
++        f"Tool '{tool_name}' has now failed {max_attempts} time(s) in a row and its "
++        "retry budget for this turn is exhausted. Do not call it again with the same "
++        "or a similar approach -- either try something materially different, use a "
++        "different tool, or explain the failure to the user."
++    )
++
++
++def _format_failure_note(
++    tool_name: str,
++    args: dict[str, Any],
++    exc: BaseException,
++    attempt: int,
++    max_attempts: int,
++) -> str:
++    remaining = max_attempts - attempt
++    tail = _format_traceback_tail(exc)
++    header = (
++        f"Tool '{tool_name}' failed on attempt {attempt}/{max_attempts} "
++        f"with {type(exc).__name__}: {exc}"
++    )
++    if remaining > 0:
++        guidance = (
++            f"You have {remaining} attempt(s) left for this tool this turn -- "
++            "inspect the traceback below, correct your arguments (or reconsider "
++            "your approach entirely), and try again."
++        )
++    else:
++        guidance = (
++            "This was your final attempt for this tool this turn -- do not retry "
++            "it again; use a different approach or inform the user of the failure."
++        )
++    return f"{header}\n\nArgs: {args}\n\nTraceback (most recent call last):\n{tail}\n\n{guidance}"
++
++
++class ToolHealingMiddleware(AgentMiddleware):
++    """
++    Hands tool failures back to the model with a structured, traceback-
++    bearing note instead of raising -- capped at ``max_attempts``
++    consecutive failures per tool name before the model is told to stop
++    retrying it.
++
++    Unlike ``ToolRetryMiddleware``, this never re-invokes the tool itself:
++    exactly one execution attempt per model-issued tool call. The cap
++    applies across the model's own retries within a run (tracked via the
++    message history), not within a single call.
++    """
++
++    def __init__(self, max_attempts: int = 3, tools: list[str] | None = None) -> None:
++        super().__init__()
++        if max_attempts < 1:
++            raise ValueError("max_attempts must be >= 1")
++        self.max_attempts = max_attempts
++        self._tool_filter = set(tools) if tools is not None else None
++
++    def _applies(self, tool_name: str) -> bool:
++        return self._tool_filter is None or tool_name in self._tool_filter
++
++    @staticmethod
++    def _get_messages(state: Any) -> list[Any]:
++        if isinstance(state, dict):
++            return state.get("messages", []) or []
++        return getattr(state, "messages", []) or []
++
++    def _tool_name_of(self, request: ToolCallRequest) -> str:
++        return request.tool.name if request.tool else request.tool_call["name"]
++
++    # ------------------------------------------------------------------
++    # Sync path
++    # ------------------------------------------------------------------
++
++    def wrap_tool_call(
++        self,
++        request: ToolCallRequest,
++        handler: Callable[[ToolCallRequest], ToolMessage | Command],
++    ) -> ToolMessage | Command:
++        tool_name = self._tool_name_of(request)
++        if not self._applies(tool_name):
++            return handler(request)
++
++        tool_call_id = request.tool_call["id"]
++        args = request.tool_call.get("args", {})
++        prior_failures = self._consecutive_failures_for(request, tool_name)
++
++        if prior_failures >= self.max_attempts:
++            logger.warning(
++                "tool_healing.budget_exhausted", tool=tool_name, attempts=prior_failures
++            )
++            return ToolMessage(
++                content=_budget_exhausted_message(tool_name, self.max_attempts),
++                tool_call_id=tool_call_id,
++                name=tool_name,
++                status="error",
++            )
++
++        attempt = prior_failures + 1
++        try:
++            result = handler(request)
++        except Exception as exc:  # noqa: BLE001 -- deliberately broad, see module docstring
++            return self._handle_failure(tool_name, tool_call_id, args, exc, attempt)
++
++        logger.debug("tool_healing.call_succeeded", tool=tool_name, attempt=attempt)
++        return result
++
++    # ------------------------------------------------------------------
++    # Async path
++    # ------------------------------------------------------------------
++
++    async def awrap_tool_call(
++        self,
++        request: ToolCallRequest,
++        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
++    ) -> ToolMessage | Command:
++        tool_name = self._tool_name_of(request)
++        if not self._applies(tool_name):
++            return await handler(request)
++
++        tool_call_id = request.tool_call["id"]
++        args = request.tool_call.get("args", {})
++        prior_failures = self._consecutive_failures_for(request, tool_name)
++
++        if prior_failures >= self.max_attempts:
++            logger.warning(
++                "tool_healing.budget_exhausted", tool=tool_name, attempts=prior_failures
++            )
++            return ToolMessage(
++                content=_budget_exhausted_message(tool_name, self.max_attempts),
++                tool_call_id=tool_call_id,
++                name=tool_name,
++                status="error",
++            )
++
++        attempt = prior_failures + 1
++        try:
++            result = await handler(request)
++        except Exception as exc:  # noqa: BLE001 -- deliberately broad, see module docstring
++            return self._handle_failure(tool_name, tool_call_id, args, exc, attempt)
++
++        logger.debug("tool_healing.call_succeeded", tool=tool_name, attempt=attempt)
++        return result
++
++    # ------------------------------------------------------------------
++    # Shared helpers
++    # ------------------------------------------------------------------
++
++    def _consecutive_failures_for(self, request: ToolCallRequest, tool_name: str) -> int:
++        return _consecutive_failures(self._get_messages(request.state), tool_name)
++
++    def _handle_failure(
++        self,
++        tool_name: str,
++        tool_call_id: str | None,
++        args: dict[str, Any],
++        exc: Exception,
++        attempt: int,
++    ) -> ToolMessage:
++        note = _format_failure_note(tool_name, args, exc, attempt, self.max_attempts)
++        logger.error(
++            "tool_healing.call_failed",
++            tool=tool_name,
++            attempt=attempt,
++            max_attempts=self.max_attempts,
++            error_type=type(exc).__name__,
++            error=str(exc),
++        )
++        return ToolMessage(content=note, tool_call_id=tool_call_id, name=tool_name, status="error")
+diff --git a/backend/knowledge/wiki_builder.py b/backend/knowledge/wiki_builder.py
+new file mode 100644
+index 0000000..282adaa
+--- /dev/null
++++ b/backend/knowledge/wiki_builder.py
+@@ -0,0 +1,271 @@
++"""
++backend/knowledge/wiki_builder.py
++===================================
++"Wiki memory" maintainer agent.
++
++Precomputes a compact, structured markdown knowledge layer -- durable
++domain knowledge synthesized from the ingested corpus + knowledge graph --
++that the live orchestrator can consult (see backend/agent/deep_orchestrator.py's
++wiki_search tool) instead of relying purely on chunk-level retrieval at
++query time. Modelled on the "wiki memory" pattern LangChain describes:
++https://www.langchain.com/blog/wiki-memory
++
++Why a separate, offline agent instead of giving the live orchestrator
++filesystem tools directly
++----------------------------------------------------------------------
++deepagents' FilesystemBackend (real disk read/write) explicitly documents
++itself as inappropriate for agents reachable over an HTTP API -- exactly
++what DeepOrchestrator is. Combined with a web_search tool, an agent with
++raw disk access is an SSRF/secrets-exfiltration risk (read a `.env`,
++"helpfully" include it in a web search). So the split is:
++
++- WikiBuilder (this module): trusted, offline-only, run manually via
++  scripts/build_wiki.py. Gets FilesystemBackend, scoped to the wiki
++  directory via virtual_mode=True (blocks `..`/absolute-path escapes),
++  and read-only tools over the corpus + knowledge graph. Never reachable
++  from chat.
++- DeepOrchestrator's wiki_search tool: a narrow, read-only, purpose-built
++  function (same shape as its existing web_search/graph_search tools),
++  not raw file access -- it can only search and return page content, not
++  write or traverse arbitrary paths.
++
++v1 scope
++--------
++Manually triggered only (no auto-rebuild-on-ingest hook yet). The
++maintainer agent decides its own topic boundaries -- it explores the
++corpus and knowledge graph and chooses however many pages make sense (up
++to settings.wiki.max_pages), rather than being forced into one page per
++document or one page per KG entity. Every run does a full rebuild of the
++wiki directory's content (the agent is instructed to overwrite existing
++pages using the current corpus as ground truth, rather than growing
++without bound across runs).
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++from typing import Any
++
++from backend.knowledge.graph import KnowledgeGraphRepository
++from backend.shared.config import Settings
++from backend.shared.database import Database
++from backend.shared.logging import get_logger
++
++logger = get_logger(__name__)
++
++_SYSTEM_PROMPT = """\
++You are the wiki maintainer for PAEKA, a personal knowledge assistant.
++
++Your job: explore the ingested document corpus and knowledge graph using \
++the read-only tools available to you, then write a small set of focused, \
++well-organized markdown wiki pages to the filesystem (write_file/read_file/\
++ls/edit_file are all scoped to the wiki directory -- you cannot write \
++anywhere else).
++
++Process:
++1. Call list_documents() and graph_stats() first to get the lay of the land.
++2. Decide the topic boundaries yourself -- group related material into \
++coherent pages (e.g. by subject area, by algorithm/technique family, by \
++project). Do not default to one page per document or one page per graph \
++entity unless that's genuinely the right granularity for what you find.
++3. Read source material with read_document() and explore relationships \
++with graph_neighbours() / list_kg_nodes() as needed to write pages that \
++synthesize and connect information, not just restate a single document.
++4. Write each page as its own markdown file (slug.md, lowercase, hyphens, \
++no spaces) with a frontmatter block at the top:
++   ---
++   title: <page title>
++   sources: [<document ids and/or kg entity ids this page draws from>]
++   ---
++   followed by the markdown body.
++5. Stay within a budget of at most {max_pages} pages -- consolidate rather \
++than fragment if you're approaching that limit.
++6. ALWAYS finish by writing index.md at the wiki root: a bullet list, one \
++line per page, in the form `- [slug.md] Title -- one-line description`. \
++This is the only file another tool will read to decide which pages to \
++open, so keep descriptions specific and keyword-rich.
++
++This is a full rebuild: treat the current corpus as ground truth and \
++overwrite existing pages rather than accumulating stale ones across runs. \
++When you believe the wiki accurately reflects the current corpus, stop.
++"""
++
++
++def _build_tools(kg: KnowledgeGraphRepository, db: Database) -> list:
++    """
++    Read-only tools over the corpus + knowledge graph for the maintainer
++    agent to explore with. Deliberately narrow and read-only -- this
++    agent's write access is scoped to the wiki directory via its
++    FilesystemBackend, not through these tools.
++    """
++
++    async def list_documents() -> str:
++        """List all successfully ingested documents (id, filename, chunk count)."""
++        rows = await db.fetchall(
++            "SELECT id, filename, chunk_count FROM documents WHERE status='ready' ORDER BY filename"
++        )
++        if not rows:
++            return "No ingested documents found."
++        return "\n".join(f"- {r['id']}: {r['filename']} ({r['chunk_count']} chunks)" for r in rows)
++
++    async def read_document(document_id: str, max_chars: int = 8000) -> str:
++        """
++        Read a document's content by concatenating its chunks in order.
++        Truncated to max_chars (default 8000) to keep context manageable
++        -- call again with a smaller/larger budget if needed.
++        """
++        rows = await db.fetchall(
++            "SELECT content, heading FROM chunks WHERE document_id=? ORDER BY chunk_index",
++            (document_id,),
++        )
++        if not rows:
++            return f"No chunks found for document_id={document_id}."
++        parts = []
++        for r in rows:
++            if r["heading"]:
++                parts.append(f"## {r['heading']}\n{r['content']}")
++            else:
++                parts.append(r["content"])
++        text = "\n\n".join(parts)
++        if len(text) > max_chars:
++            text = text[:max_chars] + f"\n\n[... truncated, {len(text) - max_chars} more chars]"
++        return text
++
++    async def graph_stats() -> str:
++        """Summary of the knowledge graph: node/edge counts and entity-type breakdown."""
++        s = await kg.stats()
++        types = ", ".join(f"{k}={v}" for k, v in s["types"].items()) or "none"
++        return f"{s['nodes']} nodes, {s['edges']} edges. Types: {types}"
++
++    async def list_kg_nodes(entity_type: str = "", limit: int = 50) -> str:
++        """
++        List knowledge-graph entities, optionally filtered by entity_type
++        (e.g. 'Algorithm', 'Concept', 'Person' -- see graph_stats() for
++        the types actually present). Capped at `limit` results.
++        """
++        nodes = await kg.list_nodes(entity_type=entity_type or None)
++        if not nodes:
++            return f"No nodes found (entity_type={entity_type or 'any'})."
++        shown = nodes[:limit]
++        lines = [f"- {n.id}: {n.label} ({n.entity_type}) -- {n.description}" for n in shown]
++        suffix = f"\n[... {len(nodes) - limit} more, narrow with entity_type]" if len(nodes) > limit else ""
++        return "\n".join(lines) + suffix
++
++    async def graph_neighbours(entity_label: str) -> str:
++        """
++        Find entities directly connected to the named entity (1 hop, both
++        directions). Use to understand how a topic relates to others
++        before deciding whether it deserves its own page or a section
++        within a broader one.
++        """
++        node = await kg.find_node_by_label(entity_label)
++        if node is None:
++            return f"No entity found with label '{entity_label}'."
++        outgoing, incoming = await kg.get_neighbours(node.id)
++        lines = [f"{node.label} ({node.entity_type}): {node.description}"]
++        for e in outgoing:
++            target = await kg.get_node(e.target_id)
++            lines.append(f"  --{e.relation_type}--> {target.label if target else e.target_id}")
++        for e in incoming:
++            source = await kg.get_node(e.source_id)
++            lines.append(f"  <--{e.relation_type}-- {source.label if source else e.source_id}")
++        return "\n".join(lines)
++
++    return [list_documents, read_document, graph_stats, list_kg_nodes, graph_neighbours]
++
++
++class WikiBuilder:
++    """
++    Builds/rebuilds the wiki-memory markdown layer. See module docstring
++    for the trust-boundary rationale (offline-only, scoped filesystem
++    access) and v1 scope (manual trigger, agent-chosen topic boundaries).
++    """
++
++    def __init__(self, agent: Any, wiki_dir: Path, max_steps: int) -> None:
++        self._agent = agent
++        self.wiki_dir = wiki_dir
++        self._max_steps = max_steps
++
++    @classmethod
++    def create(cls, settings: Settings, db: Database) -> "WikiBuilder":
++        from langchain_ollama import ChatOllama
++        from deepagents import create_deep_agent
++        from deepagents.backends import FilesystemBackend
++
++        wiki_dir = Path(settings.wiki.wiki_dir)
++        wiki_dir.mkdir(parents=True, exist_ok=True)
++
++        # Mirrors backend/api/app.py's ChatOllama construction (native
++        # /api/chat endpoint, not the OpenAI-compat /v1 layer) -- see that
++        # file's comment for why the "/v1" suffix is stripped.
++        base_url = settings.llm.base_url.rstrip("/")
++        if base_url.endswith("/v1"):
++            base_url = base_url[: -len("/v1")]
++        model = ChatOllama(
++            model=settings.llm.model,
++            base_url=base_url,
++            temperature=0.3,  # lower than the chat default -- synthesis/organization, not conversation
++            num_predict=4096,
++            client_kwargs={"timeout": 180.0},
++        )
++
++        kg = KnowledgeGraphRepository(db)
++        tools = _build_tools(kg, db)
++
++        # virtual_mode=True is what actually enforces the scoping -- it
++        # blocks `..`/absolute-path traversal outside root_dir. Without
++        # it, root_dir only affects relative-path resolution and provides
++        # no containment at all (see FilesystemBackend's own docstring).
++        backend = FilesystemBackend(root_dir=wiki_dir, virtual_mode=True)
++
++        agent = create_deep_agent(
++            model=model,
++            tools=tools,
++            system_prompt=_SYSTEM_PROMPT.format(max_pages=settings.wiki.max_pages),
++            backend=backend,
++            # No subagents, no HITL interrupt_on -- this agent is trusted
++            # and offline-only by construction (see module docstring).
++        )
++
++        logger.info(
++            "wiki_builder.ready",
++            wiki_dir=str(wiki_dir),
++            max_pages=settings.wiki.max_pages,
++            max_steps=settings.wiki.max_exploration_steps,
++        )
++        return cls(agent=agent, wiki_dir=wiki_dir, max_steps=settings.wiki.max_exploration_steps)
++
++    async def run(self) -> dict:
++        """
++        Run one full wiki rebuild. Returns a summary dict: pages written
++        (filenames under wiki_dir after the run) and whether index.md
++        exists.
++        """
++        logger.info("wiki_builder.run_started", wiki_dir=str(self.wiki_dir))
++
++        try:
++            await self._agent.ainvoke(
++                {"messages": [{"role": "user", "content": "Rebuild the wiki now."}]},
++                config={"recursion_limit": self._max_steps},
++            )
++        except Exception as exc:
++            logger.error("wiki_builder.run_failed", error_type=type(exc).__name__, error=str(exc))
++            raise
++
++        pages = sorted(p.name for p in self.wiki_dir.glob("*.md") if p.name != "index.md")
++        has_index = (self.wiki_dir / "index.md").exists()
++
++        logger.info(
++            "wiki_builder.run_completed",
++            page_count=len(pages),
++            has_index=has_index,
++            pages=pages,
++        )
++        if not has_index:
++            logger.warning(
++                "wiki_builder.missing_index",
++                reason="agent finished without writing index.md -- wiki_search's lookup will fall "
++                       "back to scanning page filenames, which is slower and less accurate",
++            )
++
++        return {"pages": pages, "has_index": has_index, "wiki_dir": str(self.wiki_dir)}
+diff --git a/backend/shared/config.py b/backend/shared/config.py
+index 581dc7e..c588591 100644
+--- a/backend/shared/config.py
++++ b/backend/shared/config.py
+@@ -183,6 +183,30 @@ class LoggingSettings(BaseModel):
+     format: str = "console"
+ 
+ 
++class WikiSettings(BaseModel):
++    """
++    "Wiki memory" -- a small maintainer agent periodically reads the
++    ingested corpus + knowledge graph and writes a set of synthesized
++    markdown pages the live orchestrator can consult, instead of (or
++    alongside) chunk-level vector/graph retrieval at query time. See
++    backend/knowledge/wiki_builder.py.
++
++    v1 is manually triggered only (scripts/build_wiki.py) -- no
++    ingestion-hook or scheduled auto-rebuild yet.
++    """
++    enabled: bool = True
++    wiki_dir: str = "data/wiki"
++    # Loose ceiling so a vague prompt doesn't sprawl into hundreds of
++    # tiny pages -- the maintainer agent chooses its own topic
++    # boundaries (see wiki_builder.py's system prompt) but is told this
++    # budget up front.
++    max_pages: int = 40
++    # Caps the maintainer agent's own tool-call budget for one run
++    # (LangGraph recursion_limit), so a confused agent can't loop
++    # indefinitely re-reading documents.
++    max_exploration_steps: int = 60
++
++
+ class Settings(BaseSettings):
+     model_config = SettingsConfigDict(
+         env_prefix="PAEKA_",
+@@ -208,6 +232,7 @@ class Settings(BaseSettings):
+     iteration: IterationSettings = Field(default_factory=IterationSettings)
+     tool_calling: ToolCallingSettings = Field(default_factory=ToolCallingSettings)
+     logging: LoggingSettings = Field(default_factory=LoggingSettings)
++    wiki: WikiSettings = Field(default_factory=WikiSettings)
+ 
+     deploy_mode: str = "development"
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+index 9fb68c1..19276ec 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -89,7 +89,17 @@ dependencies = [
+     "langgraph>=0.2.0",
+     "langchain-core>=1.4.8",
+     "langchain>=1.3.11",
+-    "deepagents>=0.6.12",
++    # [quickjs] extra pulls in langchain-quickjs (>=0.3.2), which provides
++    # CodeInterpreterMiddleware for "dynamic subagents" -- the deep
++    # orchestrator's model can write short JS orchestration scripts that
++    # dispatch subagents via a task() global instead of one task-tool call
++    # per dispatch. See backend/agent/deep_orchestrator.py::_build_middleware().
++    # langchain-quickjs itself is pure Python, but its native quickjs-rs
++    # backend only ships prebuilt wheels for a subset of CPython
++    # versions/platforms -- if none matches, the import fails at runtime
++    # and DeepOrchestrator degrades gracefully (logs + skips), it does not
++    # crash the app. See that function's docstring for details.
++    "deepagents[quickjs]>=0.6.12",
+ 
+     # -- ReAct loop: native function calling via Ollama directly ----------
+     # [MIGRATION] litellm removed -- it was an extra abstraction layer that
+diff --git a/scripts/build_wiki.py b/scripts/build_wiki.py
+new file mode 100644
+index 0000000..e45f6fc
+--- /dev/null
++++ b/scripts/build_wiki.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""
++scripts/build_wiki.py
++=======================
++Manually trigger a wiki-memory rebuild -- see backend/knowledge/wiki_builder.py.
++
++v1 is manual-trigger-only by design (see WikiSettings docstring in
++backend/shared/config.py): no automatic rebuild-on-ingest hook yet.
++Re-run this after ingesting new documents or refining the knowledge graph
++to keep the wiki in sync.
++
++Usage:
++    uv run python scripts/build_wiki.py
++    uv run python scripts/build_wiki.py --config config/settings.toml
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from backend.knowledge.wiki_builder import WikiBuilder
++from backend.shared.config import get_settings
++from backend.shared.database import Database
++
++
++async def build(config_path: str) -> None:
++    settings = get_settings(config_path)
++
++    if not settings.wiki.enabled:
++        print("Wiki memory is disabled (wiki.enabled=false in settings) -- nothing to do.")
++        return
++
++    print(f"Connecting to {settings.database.sqlite_path} ...")
++    async with Database(settings.database.sqlite_path) as db:
++        print(f"Building wiki maintainer agent (model={settings.llm.model}) ...")
++        builder = WikiBuilder.create(settings, db)
++
++        print(f"Rebuilding wiki at {builder.wiki_dir} ...")
++        print("(this runs the maintainer agent -- may take a while depending on corpus size)")
++        summary = await builder.run()
++
++    print(f"\nDone. {len(summary['pages'])} page(s) written to {summary['wiki_dir']}:")
++    for page in summary["pages"]:
++        print(f"  - {page}")
++    if not summary["has_index"]:
++        print("\nWARNING: the agent did not write index.md -- wiki_search will fall back to a "
++              "slower filename scan. Check the logs (wiki_builder.missing_index) and consider "
++              "re-running.")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="Rebuild PAEKA's wiki-memory layer")
++    parser.add_argument("--config", default="config/settings.toml",
++                        help="Path to settings.toml (default: config/settings.toml)")
++    args = parser.parse_args()
++
++    asyncio.run(build(args.config))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/unit/test_deep_orchestrator.py b/tests/unit/test_deep_orchestrator.py
+new file mode 100644
+index 0000000..92bc385
+--- /dev/null
++++ b/tests/unit/test_deep_orchestrator.py
+@@ -0,0 +1,232 @@
++"""
++tests/unit/test_deep_orchestrator.py
++=====================================
++Unit tests for backend.agent.deep_orchestrator:
++
++- The three MCP tool wrappers (web_search/graph_search/qdrant_ingest)
++  raise ToolExecutionError on an "[MCP ERROR]" result and return normally
++  otherwise -- this is the adapter ToolHealingMiddleware depends on to see
++  failures at all (see test_tool_healing.py for the middleware itself).
++- _build_middleware()'s graceful degradation when langchain-quickjs isn't
++  importable, and its no-op-on-empty-subagents shortcut.
++
++These tests stub out backend.mcp.client.call_tool and
++backend.tools.schemas.tools_in_groups rather than hitting a real MCP
++server -- they're testing the wrapper/adapter logic, not the MCP
++transport (that's covered by backend/mcp's own tests).
++"""
++
++from __future__ import annotations
++
++import sys
++from types import ModuleType
++from unittest.mock import AsyncMock, patch
++
++import pytest
++
++from backend.agent.deep_orchestrator import _build_middleware, _make_mcp_tools, _make_wiki_tool
++from backend.agent.tool_healing import ToolExecutionError, ToolHealingMiddleware
++
++
++# ---------------------------------------------------------------------------
++# _make_mcp_tools wrapper behaviour
++# ---------------------------------------------------------------------------
++
++def _build_tools(call_tool_result):
++    """
++    Build the three tool wrappers with both call_tool() and
++    tools_in_groups() patched *before* construction.
++
++    _make_mcp_tools() does `from backend.mcp.client import call_tool`
++    inside its own function body (not at module level), so the returned
++    closures bind whatever call_tool is at construction time. Patching
++    backend.mcp.client.call_tool *after* the tools already exist has no
++    effect on them -- the patch must be active while _make_mcp_tools()
++    itself runs.
++    """
++    with (
++        patch("backend.mcp.client.call_tool", new=AsyncMock(return_value=call_tool_result)),
++        patch("backend.tools.schemas.tools_in_groups", return_value={"web_search", "graph_search", "qdrant_ingest"}),
++    ):
++        tools = _make_mcp_tools(mcp_url="http://localhost:9999")
++    return {t.__name__: t for t in tools}
++
++
++async def test_web_search_returns_result_on_success():
++    tools = _build_tools("3 results found")
++    result = await tools["web_search"](query="transformers", num_results=3)
++    assert result == "3 results found"
++
++
++async def test_web_search_raises_tool_execution_error_on_mcp_failure():
++    tools = _build_tools("[MCP ERROR] web_search: timeout")
++    with pytest.raises(ToolExecutionError) as excinfo:
++        await tools["web_search"](query="transformers")
++    assert excinfo.value.tool_name == "web_search"
++    assert excinfo.value.call_args == {"query": "transformers", "num_results": 3}
++
++
++async def test_graph_search_raises_tool_execution_error_on_mcp_failure():
++    tools = _build_tools("[MCP ERROR] graph_search: not found")
++    with pytest.raises(ToolExecutionError) as excinfo:
++        await tools["graph_search"](entity="BERT", max_hops=2)
++    assert excinfo.value.tool_name == "graph_search"
++
++
++async def test_qdrant_ingest_raises_tool_execution_error_on_mcp_failure():
++    tools = _build_tools("[MCP ERROR] qdrant_ingest: connection refused")
++    with pytest.raises(ToolExecutionError) as excinfo:
++        await tools["qdrant_ingest"](content="some text")
++    assert excinfo.value.tool_name == "qdrant_ingest"
++
++
++async def test_qdrant_ingest_returns_result_on_success():
++    tools = _build_tools("ingested chunk abc123")
++    result = await tools["qdrant_ingest"](content="some text", metadata='{"source": "chat"}')
++    assert result == "ingested chunk abc123"
++
++
++# ---------------------------------------------------------------------------
++# _build_middleware
++# ---------------------------------------------------------------------------
++
++def test_build_middleware_always_includes_tool_healing():
++    middleware = _build_middleware(subagents=[])
++    assert any(isinstance(m, ToolHealingMiddleware) for m in middleware)
++
++
++def test_build_middleware_skips_code_interpreter_when_no_subagents():
++    # No subagents registered -- dynamic dispatch has nothing to fan out
++    # to, so the middleware list should be tool-healing only regardless
++    # of whether langchain-quickjs is installed.
++    middleware = _build_middleware(subagents=[])
++    assert len(middleware) == 1
++    assert isinstance(middleware[0], ToolHealingMiddleware)
++
++
++def test_build_middleware_degrades_gracefully_without_quickjs():
++    """If langchain_quickjs isn't importable, DeepOrchestrator must not
++    crash -- it should log and fall back to tool-healing only."""
++    fake_subagents = [{"name": "rag_researcher", "description": "d", "graph": object()}]
++
++    # Simulate the import failing regardless of whether the real package
++    # happens to be installed in this environment.
++    with patch.dict(sys.modules, {"langchain_quickjs": None}):
++        middleware = _build_middleware(subagents=fake_subagents)
++
++    assert len(middleware) == 1
++    assert isinstance(middleware[0], ToolHealingMiddleware)
++
++
++def test_build_middleware_adds_code_interpreter_when_quickjs_available():
++    fake_subagents = [{"name": "rag_researcher", "description": "d", "graph": object()}]
++
++    fake_module = ModuleType("langchain_quickjs")
++
++    class _FakeCodeInterpreterMiddleware:
++        def __init__(self, *args, **kwargs):
++            pass
++
++    fake_module.CodeInterpreterMiddleware = _FakeCodeInterpreterMiddleware
++
++    with patch.dict(sys.modules, {"langchain_quickjs": fake_module}):
++        middleware = _build_middleware(subagents=fake_subagents)
++
++    assert len(middleware) == 2
++    assert isinstance(middleware[0], ToolHealingMiddleware)
++    assert isinstance(middleware[1], _FakeCodeInterpreterMiddleware)
++
++
++# ---------------------------------------------------------------------------
++# _make_wiki_tool
++# ---------------------------------------------------------------------------
++
++async def test_wiki_search_returns_message_when_wiki_not_built(tmp_path):
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path / "does_not_exist"))
++    result = await tool(query="transformers")
++    assert "hasn't been built yet" in result
++
++
++async def test_wiki_search_returns_message_for_empty_wiki_dir(tmp_path):
++    # Directory exists but has no .md pages -- same "not built" message.
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++    result = await tool(query="transformers")
++    assert "hasn't been built yet" in result
++
++
++async def test_wiki_search_rejects_empty_query(tmp_path):
++    (tmp_path / "index.md").write_text("- [a.md] A -- about a\n", encoding="utf-8")
++    (tmp_path / "a.md").write_text("content", encoding="utf-8")
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++    result = await tool(query="   ")
++    assert "Empty query" in result
++
++
++async def test_wiki_search_matches_via_index(tmp_path):
++    (tmp_path / "index.md").write_text(
++        "- [transformers.md] Transformers -- attention-based architectures\n"
++        "- [rl.md] Reinforcement Learning -- reward-driven agents\n",
++        encoding="utf-8",
++    )
++    (tmp_path / "transformers.md").write_text(
++        "---\ntitle: Transformers\n---\nTransformers use self-attention.",
++        encoding="utf-8",
++    )
++    (tmp_path / "rl.md").write_text("---\ntitle: RL\n---\nRL is about rewards.", encoding="utf-8")
++
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++    result = await tool(query="attention")
++
++    assert "transformers.md" in result
++    assert "self-attention" in result
++    assert "rl.md" not in result
++
++
++async def test_wiki_search_falls_back_to_filename_scan_without_index(tmp_path):
++    (tmp_path / "reinforcement-learning.md").write_text(
++        "---\ntitle: RL\n---\nPolicy gradients and value functions.", encoding="utf-8"
++    )
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++
++    result = await tool(query="reinforcement")
++
++    assert "reinforcement-learning.md" in result
++    assert "Policy gradients" in result
++
++
++async def test_wiki_search_no_match_returns_clear_message(tmp_path):
++    (tmp_path / "index.md").write_text("- [a.md] A -- about a\n", encoding="utf-8")
++    (tmp_path / "a.md").write_text("content about a", encoding="utf-8")
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++
++    result = await tool(query="quantum-chromodynamics")
++
++    assert "No wiki pages matched" in result
++
++
++async def test_wiki_search_truncates_long_pages(tmp_path):
++    (tmp_path / "index.md").write_text("- [big.md] Big -- a very long page\n", encoding="utf-8")
++    (tmp_path / "big.md").write_text("x" * 10_000, encoding="utf-8")
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++
++    result = await tool(query="long")
++
++    assert "truncated" in result
++    assert len(result) < 10_000
++
++
++async def test_wiki_search_raises_tool_execution_error_on_read_failure(tmp_path):
++    (tmp_path / "index.md").write_text("- [gone.md] Gone -- vanishes before read\n", encoding="utf-8")
++    page = tmp_path / "gone.md"
++    page.write_text("content", encoding="utf-8")
++    tool = _make_wiki_tool(wiki_dir=str(tmp_path))
++
++    with patch("pathlib.Path.read_text", side_effect=OSError("simulated disk error")):
++        with pytest.raises(ToolExecutionError) as excinfo:
++            await tool(query="gone")
++    assert excinfo.value.tool_name == "wiki_search"
++
++
++async def test_wiki_search_registered_as_hitl_gated_tool():
++    from backend.agent.deep_orchestrator import _INTERRUPT_ON
++    assert _INTERRUPT_ON.get("wiki_search") is True
+diff --git a/tests/unit/test_tool_healing.py b/tests/unit/test_tool_healing.py
+new file mode 100644
+index 0000000..e12f804
+--- /dev/null
++++ b/tests/unit/test_tool_healing.py
+@@ -0,0 +1,225 @@
++"""
++tests/unit/test_tool_healing.py
++================================
++Unit tests for backend.agent.tool_healing: consecutive-failure counting
++from message history, the raise_on_mcp_error() adapter, and
++ToolHealingMiddleware's bounded hand-back-to-the-model behaviour (never
++retries the same call itself; short-circuits once the model has retried
++too many times).
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Any
++
++import pytest
++from langchain_core.messages import AIMessage, ToolMessage
++
++from backend.agent.tool_healing import (
++    ToolExecutionError,
++    ToolHealingMiddleware,
++    _consecutive_failures,
++    raise_on_mcp_error,
++)
++
++
++# ---------------------------------------------------------------------------
++# raise_on_mcp_error
++# ---------------------------------------------------------------------------
++
++def test_raise_on_mcp_error_passes_through_success():
++    assert raise_on_mcp_error("web_search", {"query": "x"}, "some result") == "some result"
++
++
++def test_raise_on_mcp_error_raises_on_sentinel():
++    with pytest.raises(ToolExecutionError) as excinfo:
++        raise_on_mcp_error("web_search", {"query": "x"}, "[MCP ERROR] web_search: boom")
++    assert excinfo.value.tool_name == "web_search"
++    assert excinfo.value.call_args == {"query": "x"}
++    assert "boom" in str(excinfo.value)
++
++
++def test_raise_on_mcp_error_ignores_non_string_results():
++    # Defensive: a non-str result (shouldn't happen in practice) is not
++    # mistaken for an error sentinel.
++    assert raise_on_mcp_error("t", {}, 42) == 42  # type: ignore[arg-type]
++
++
++# ---------------------------------------------------------------------------
++# _consecutive_failures
++# ---------------------------------------------------------------------------
++
++def _err(name: str, call_id: str = "c1") -> ToolMessage:
++    return ToolMessage(content="boom", name=name, tool_call_id=call_id, status="error")
++
++
++def _ok(name: str, call_id: str = "c1") -> ToolMessage:
++    return ToolMessage(content="fine", name=name, tool_call_id=call_id, status="success")
++
++
++def test_consecutive_failures_empty_history():
++    assert _consecutive_failures([], "web_search") == 0
++
++
++def test_consecutive_failures_counts_trailing_run():
++    messages = [_err("web_search"), _err("web_search"), _err("web_search")]
++    assert _consecutive_failures(messages, "web_search") == 3
++
++
++def test_consecutive_failures_resets_on_success():
++    messages = [_err("web_search"), _ok("web_search"), _err("web_search")]
++    assert _consecutive_failures(messages, "web_search") == 1
++
++
++def test_consecutive_failures_ignores_other_tools():
++    messages = [_err("web_search"), _err("web_search"), _err("graph_search")]
++    assert _consecutive_failures(messages, "web_search") == 2
++    assert _consecutive_failures(messages, "graph_search") == 1
++
++
++def test_consecutive_failures_ignores_non_tool_messages():
++    messages = [_err("web_search"), AIMessage(content="thinking..."), _err("web_search")]
++    assert _consecutive_failures(messages, "web_search") == 2
++
++
++# ---------------------------------------------------------------------------
++# ToolHealingMiddleware
++# ---------------------------------------------------------------------------
++
++@dataclass
++class _FakeTool:
++    name: str
++
++
++@dataclass
++class _FakeRequest:
++    tool_call: dict
++    state: dict
++    tool: Any = None
++    runtime: Any = None
++
++
++async def _raising_handler(request):
++    raise ValueError("simulated tool crash")
++
++
++async def _ok_handler(request):
++    return ToolMessage(content="ok", tool_call_id=request.tool_call["id"], name=request.tool_call["name"])
++
++
++async def test_awrap_tool_call_success_passes_through():
++    mw = ToolHealingMiddleware(max_attempts=3)
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {"query": "x"}, "id": "1"}, state={"messages": []})
++
++    result = await mw.awrap_tool_call(request, _ok_handler)
++
++    assert isinstance(result, ToolMessage)
++    assert result.content == "ok"
++    assert result.status == "success"
++
++
++async def test_awrap_tool_call_failure_returns_structured_note_not_raise():
++    mw = ToolHealingMiddleware(max_attempts=3)
++    request = _FakeRequest(
++        tool_call={"name": "web_search", "args": {"query": "x"}, "id": "1"},
++        state={"messages": []},
++    )
++
++    result = await mw.awrap_tool_call(request, _raising_handler)
++
++    assert isinstance(result, ToolMessage)
++    assert result.status == "error"
++    assert "attempt 1/3" in result.content
++    assert "ValueError" in result.content
++    assert "simulated tool crash" in result.content
++    assert "2 attempt(s) left" in result.content
++
++
++async def test_awrap_tool_call_never_retries_same_call_itself():
++    """The handler is invoked exactly once per wrap -- healing hands the
++    failure to the model rather than looping internally."""
++    calls = 0
++
++    async def _counting_handler(request):
++        nonlocal calls
++        calls += 1
++        raise RuntimeError("nope")
++
++    mw = ToolHealingMiddleware(max_attempts=3)
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {}, "id": "1"}, state={"messages": []})
++
++    await mw.awrap_tool_call(request, _counting_handler)
++
++    assert calls == 1
++
++
++async def test_awrap_tool_call_short_circuits_after_budget_exhausted():
++    mw = ToolHealingMiddleware(max_attempts=2)
++    # Two prior consecutive failures already in history -- budget is spent.
++    state = {"messages": [_err("web_search"), _err("web_search")]}
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {"query": "x"}, "id": "3"}, state=state)
++
++    calls = 0
++
++    async def _should_not_be_called(request):
++        nonlocal calls
++        calls += 1
++        return ToolMessage(content="should not happen", tool_call_id="3", name="web_search")
++
++    result = await mw.awrap_tool_call(request, _should_not_be_called)
++
++    assert calls == 0, "handler must not execute once the retry budget is exhausted"
++    assert isinstance(result, ToolMessage)
++    assert result.status == "error"
++    assert "exhausted" in result.content
++    assert "web_search" in result.content
++
++
++async def test_awrap_tool_call_last_attempt_message_says_final():
++    mw = ToolHealingMiddleware(max_attempts=2)
++    state = {"messages": [_err("web_search")]}  # 1 prior failure, this is attempt 2/2
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {}, "id": "2"}, state=state)
++
++    result = await mw.awrap_tool_call(request, _raising_handler)
++
++    assert "final attempt" in result.content
++    assert "2/2" in result.content
++
++
++async def test_tool_filter_excludes_other_tools():
++    mw = ToolHealingMiddleware(max_attempts=1, tools=["qdrant_ingest"])
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {}, "id": "1"}, state={"messages": []})
++
++    # web_search is outside the filter -- exception must propagate untouched.
++    with pytest.raises(ValueError, match="simulated tool crash"):
++        await mw.awrap_tool_call(request, _raising_handler)
++
++
++async def test_tool_filter_includes_listed_tool():
++    mw = ToolHealingMiddleware(max_attempts=3, tools=["web_search"])
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {}, "id": "1"}, state={"messages": []})
++
++    result = await mw.awrap_tool_call(request, _raising_handler)
++
++    assert isinstance(result, ToolMessage)
++    assert result.status == "error"
++
++
++def test_max_attempts_must_be_positive():
++    with pytest.raises(ValueError):
++        ToolHealingMiddleware(max_attempts=0)
++
++
++def test_sync_wrap_tool_call_mirrors_async_behaviour():
++    mw = ToolHealingMiddleware(max_attempts=2)
++    request = _FakeRequest(tool_call={"name": "web_search", "args": {}, "id": "1"}, state={"messages": []})
++
++    def _sync_raiser(request):
++        raise ValueError("sync crash")
++
++    result = mw.wrap_tool_call(request, _sync_raiser)
++
++    assert isinstance(result, ToolMessage)
++    assert result.status == "error"
++    assert "sync crash" in result.content
+diff --git a/tests/unit/test_wiki_builder.py b/tests/unit/test_wiki_builder.py
+new file mode 100644
+index 0000000..a6c1e07
+--- /dev/null
++++ b/tests/unit/test_wiki_builder.py
+@@ -0,0 +1,216 @@
++"""
++tests/unit/test_wiki_builder.py
++=================================
++Unit tests for backend.knowledge.wiki_builder:
++
++- The read-only tools (_build_tools) against a real (temp-file) SQLite
++  Database + KnowledgeGraphRepository -- these are the maintainer agent's
++  only way to see the corpus, so their correctness matters more than most
++  of the surrounding wiring.
++- WikiBuilder.run()'s post-run bookkeeping (page discovery, missing-index
++  warning) against a fake agent that just writes files, without needing a
++  real LLM or FilesystemBackend.
++"""
++
++from __future__ import annotations
++
++from unittest.mock import AsyncMock
++
++import pytest
++
++from backend.knowledge.graph import KnowledgeGraphRepository
++from backend.knowledge.wiki_builder import WikiBuilder, _build_tools
++from backend.shared.database import Database
++
++
++@pytest.fixture()
++async def db(tmp_path):
++    database = Database(str(tmp_path / "test.db"))
++    await database.connect()
++    yield database
++    await database.close()
++
++
++@pytest.fixture()
++async def kg(db):
++    return KnowledgeGraphRepository(db)
++
++
++# ---------------------------------------------------------------------------
++# list_documents / read_document
++# ---------------------------------------------------------------------------
++
++async def test_list_documents_empty(db, kg):
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++    result = await tools["list_documents"]()
++    assert "No ingested documents" in result
++
++
++async def test_list_documents_shows_ready_docs_only(db, kg):
++    await db.execute(
++        "INSERT INTO documents (id, filename, filepath, status, chunk_count) VALUES (?,?,?,?,?)",
++        ("doc1", "paper.pdf", "/x/paper.pdf", "ready", 3),
++    )
++    await db.execute(
++        "INSERT INTO documents (id, filename, filepath, status, chunk_count) VALUES (?,?,?,?,?)",
++        ("doc2", "pending.pdf", "/x/pending.pdf", "pending", 0),
++    )
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["list_documents"]()
++
++    assert "paper.pdf" in result
++    assert "pending.pdf" not in result
++
++
++async def test_read_document_concatenates_chunks_in_order(db, kg):
++    await db.execute(
++        "INSERT INTO documents (id, filename, filepath, status) VALUES (?,?,?,?)",
++        ("doc1", "paper.pdf", "/x/paper.pdf", "ready"),
++    )
++    await db.execute(
++        "INSERT INTO chunks (id, document_id, chunk_index, content, heading) VALUES (?,?,?,?,?)",
++        ("c1", "doc1", 0, "Introduction text.", "Introduction"),
++    )
++    await db.execute(
++        "INSERT INTO chunks (id, document_id, chunk_index, content, heading) VALUES (?,?,?,?,?)",
++        ("c2", "doc1", 1, "Methods text.", "Methods"),
++    )
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["read_document"](document_id="doc1")
++
++    assert result.index("Introduction") < result.index("Methods")
++    assert "Introduction text." in result
++    assert "Methods text." in result
++
++
++async def test_read_document_truncates_long_content(db, kg):
++    await db.execute(
++        "INSERT INTO documents (id, filename, filepath, status) VALUES (?,?,?,?)",
++        ("doc1", "paper.pdf", "/x/paper.pdf", "ready"),
++    )
++    await db.execute(
++        "INSERT INTO chunks (id, document_id, chunk_index, content) VALUES (?,?,?,?)",
++        ("c1", "doc1", 0, "x" * 5000),
++    )
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["read_document"](document_id="doc1", max_chars=100)
++
++    assert "truncated" in result
++    assert len(result) < 5000
++
++
++async def test_read_document_missing_id(db, kg):
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++    result = await tools["read_document"](document_id="nope")
++    assert "No chunks found" in result
++
++
++# ---------------------------------------------------------------------------
++# graph_stats / list_kg_nodes / graph_neighbours
++# ---------------------------------------------------------------------------
++
++async def test_graph_stats_empty(db, kg):
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++    result = await tools["graph_stats"]()
++    assert "0 nodes, 0 edges" in result
++
++
++async def test_graph_stats_reflects_seeded_graph(db, kg):
++    await kg.upsert_node("Transformer", "Algorithm", description="Attention-based model")
++    await kg.upsert_node("BERT", "Algorithm", description="Bidirectional transformer")
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["graph_stats"]()
++
++    assert "2 nodes" in result
++    assert "Algorithm=2" in result
++
++
++async def test_list_kg_nodes_filters_by_type(db, kg):
++    await kg.upsert_node("Transformer", "Algorithm", description="d1")
++    await kg.upsert_node("Turing", "Person", description="d2")
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["list_kg_nodes"](entity_type="Person")
++
++    assert "Turing" in result
++    assert "Transformer" not in result
++
++
++async def test_graph_neighbours_reports_both_directions(db, kg):
++    a = await kg.upsert_node("Transformer", "Algorithm")
++    b = await kg.upsert_node("BERT", "Algorithm")
++    c = await kg.upsert_node("Attention", "Concept")
++    await kg.upsert_edge(b.id, a.id, "EXTENDS")
++    await kg.upsert_edge(a.id, c.id, "USES")
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++
++    result = await tools["graph_neighbours"](entity_label="Transformer")
++
++    assert "EXTENDS" in result and "BERT" in result
++    assert "USES" in result and "Attention" in result
++
++
++async def test_graph_neighbours_unknown_entity(db, kg):
++    tools = {t.__name__: t for t in _build_tools(kg, db)}
++    result = await tools["graph_neighbours"](entity_label="Nonexistent")
++    assert "No entity found" in result
++
++
++# ---------------------------------------------------------------------------
++# WikiBuilder.run() post-processing
++# ---------------------------------------------------------------------------
++
++def _make_builder(tmp_path, write_pages: bool = True, write_index: bool = True):
++    fake_agent = AsyncMock()
++
++    async def _ainvoke(*args, **kwargs):
++        if write_pages:
++            (tmp_path / "transformers.md").write_text("---\ntitle: T\n---\nbody", encoding="utf-8")
++        if write_index:
++            (tmp_path / "index.md").write_text("- [transformers.md] T -- desc\n", encoding="utf-8")
++        return {"messages": []}
++
++    fake_agent.ainvoke.side_effect = _ainvoke
++    return WikiBuilder(agent=fake_agent, wiki_dir=tmp_path, max_steps=10)
++
++
++async def test_run_reports_written_pages(tmp_path):
++    builder = _make_builder(tmp_path)
++    summary = await builder.run()
++    assert summary["pages"] == ["transformers.md"]
++    assert summary["has_index"] is True
++
++
++async def test_run_warns_when_index_missing(tmp_path):
++    builder = _make_builder(tmp_path, write_index=False)
++    summary = await builder.run()
++    assert summary["has_index"] is False
++
++
++async def test_run_excludes_index_from_page_list(tmp_path):
++    builder = _make_builder(tmp_path)
++    summary = await builder.run()
++    assert "index.md" not in summary["pages"]
++
++
++async def test_run_propagates_agent_failure(tmp_path):
++    fake_agent = AsyncMock()
++    fake_agent.ainvoke.side_effect = RuntimeError("model unavailable")
++    builder = WikiBuilder(agent=fake_agent, wiki_dir=tmp_path, max_steps=10)
++
++    with pytest.raises(RuntimeError, match="model unavailable"):
++        await builder.run()
++
++
++async def test_run_passes_recursion_limit_from_max_steps(tmp_path):
++    builder = _make_builder(tmp_path)
++    builder._max_steps = 7
++
++    await builder.run()
++
++    _, kwargs = builder._agent.ainvoke.call_args
++    assert kwargs["config"]["recursion_limit"] == 7

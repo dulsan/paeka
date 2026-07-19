@@ -415,6 +415,28 @@ Decision types:
 
 ---
 
+### `GET /api/agent/deep/trace/{thread_id}`
+
+Full message trace for a deep-agent thread — every human/ai/tool message the checkpointer has recorded, not just the final answer. Built for external observability UIs (e.g. an Obsidian side panel) that want to show what the orchestrator actually did: which tools it called, with what arguments, what came back, and any tool-healing retries (a healed failure shows up as an ordinary `status: "error"` tool event — see `backend/agent/tool_healing.py`).
+
+**Response** `200`
+```json
+{
+  "thread_id": "a1b2c3d4e5f60001",
+  "events": [
+    {"role": "human", "content": "What recent papers...", "name": null, "tool_call_id": null, "status": null, "tool_calls": []},
+    {"role": "ai", "content": "", "name": null, "tool_call_id": null, "status": null,
+     "tool_calls": [{"name": "web_search", "args": {"query": "..."}, "id": "call_1"}]},
+    {"role": "tool", "content": "3 results found", "name": "web_search", "tool_call_id": "call_1", "status": "success", "tool_calls": []},
+    {"role": "ai", "content": "Based on the results...", "name": null, "tool_call_id": null, "status": null, "tool_calls": []}
+  ]
+}
+```
+
+An unrecognised `thread_id` returns `200` with an empty `events` list, not a `404` — a thread that never ran and one with nothing checkpointed yet look the same from here. `503` if the deep orchestrator isn't initialised. Subagent (`rag_researcher`) internals are not broken out separately — only the top-level orchestrator's own message history is visible.
+
+---
+
 ## Models
 
 ### `GET /api/models`

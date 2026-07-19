@@ -158,3 +158,63 @@ async def test_react_route_returns_422_when_neither_message_field_is_set():
         await react(body, request)
 
     assert exc_info.value.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# GET /api/agent/deep/trace/{thread_id}
+# ---------------------------------------------------------------------------
+
+class _DeepOrchestratorStub:
+    def __init__(self, trace=None):
+        self._trace = trace if trace is not None else []
+
+    async def get_trace(self, thread_id):
+        return self._trace
+
+
+class _DeepStateStub:
+    def __init__(self, deep_orchestrator=None):
+        self.deep_orchestrator = deep_orchestrator
+
+
+class _DeepRequestStub:
+    def __init__(self, deep_orchestrator=None):
+        self.app = type("AppStub", (), {"state": _DeepStateStub(deep_orchestrator=deep_orchestrator)})()
+
+
+async def test_deep_agent_trace_returns_events():
+    from backend.api.routes.agent import deep_agent_trace, TraceResponse
+
+    events = [
+        {"role": "human", "content": "hi", "name": None, "tool_call_id": None, "status": None, "tool_calls": []},
+        {"role": "ai", "content": "hello", "name": None, "tool_call_id": None, "status": None, "tool_calls": []},
+    ]
+    request = _DeepRequestStub(deep_orchestrator=_DeepOrchestratorStub(trace=events))
+
+    response = await deep_agent_trace("thread-1", request)
+
+    assert isinstance(response, TraceResponse)
+    assert response.thread_id == "thread-1"
+    assert len(response.events) == 2
+    assert response.events[0].role == "human"
+
+
+async def test_deep_agent_trace_returns_empty_for_unknown_thread():
+    from backend.api.routes.agent import deep_agent_trace
+
+    request = _DeepRequestStub(deep_orchestrator=_DeepOrchestratorStub(trace=[]))
+    response = await deep_agent_trace("unknown-thread", request)
+
+    assert response.events == []
+
+
+async def test_deep_agent_trace_returns_503_when_orchestrator_unavailable():
+    from backend.api.routes.agent import deep_agent_trace
+    from fastapi import HTTPException
+
+    request = _DeepRequestStub(deep_orchestrator=None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await deep_agent_trace("thread-1", request)
+
+    assert exc_info.value.status_code == 503

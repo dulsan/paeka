@@ -183,6 +183,58 @@ class LoggingSettings(BaseModel):
     format: str = "console"
 
 
+class WikiSettings(BaseModel):
+    """
+    "Wiki memory" -- a small maintainer agent periodically reads the
+    ingested corpus + knowledge graph and writes a set of synthesized
+    markdown pages the live orchestrator can consult, instead of (or
+    alongside) chunk-level vector/graph retrieval at query time. See
+    backend/knowledge/wiki_builder.py.
+
+    v1 is manually triggered only (scripts/build_wiki.py) -- no
+    ingestion-hook or scheduled auto-rebuild yet.
+    """
+    enabled: bool = True
+    wiki_dir: str = "data/wiki"
+    # Loose ceiling so a vague prompt doesn't sprawl into hundreds of
+    # tiny pages -- the maintainer agent chooses its own topic
+    # boundaries (see wiki_builder.py's system prompt) but is told this
+    # budget up front.
+    max_pages: int = 40
+    # Caps the maintainer agent's own tool-call budget for one run
+    # (LangGraph recursion_limit), so a confused agent can't loop
+    # indefinitely re-reading documents.
+    max_exploration_steps: int = 60
+
+
+class ObsidianSettings(BaseModel):
+    """
+    Connects the deep orchestrator to an Obsidian vault via the community
+    "Local REST API" plugin's built-in MCP server. See
+    backend/mcp/obsidian_client.py's module docstring for the setup
+    steps required in Obsidian itself -- this integration is disabled by
+    default because it depends on that manual, per-machine setup.
+
+    tool_names maps PAEKA's logical operation -> the actual MCP tool name
+    your installed server exposes. Defaults match
+    coddingtonbear/obsidian-local-rest-api's built-in server as of
+    mid-2026; if a call fails with "tool not found", check your server's
+    tool list (Obsidian: Settings -> Local REST API, or a `tools/list`
+    call) and adjust here -- no code changes needed.
+    """
+    enabled: bool = False
+    mcp_url: str = "http://127.0.0.1:27123/mcp/"
+    api_key: str = ""
+    verify_tls: bool = True
+    tool_names: dict[str, str] = Field(default_factory=lambda: {
+        "search": "search",
+        "read_note": "get_file_contents",
+        "list_vault": "list_files_in_vault",
+        "list_dir": "list_files_in_dir",
+        "append_note": "append_content",
+    })
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PAEKA_",
@@ -208,6 +260,8 @@ class Settings(BaseSettings):
     iteration: IterationSettings = Field(default_factory=IterationSettings)
     tool_calling: ToolCallingSettings = Field(default_factory=ToolCallingSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    wiki: WikiSettings = Field(default_factory=WikiSettings)
+    obsidian: ObsidianSettings = Field(default_factory=ObsidianSettings)
 
     deploy_mode: str = "development"
 

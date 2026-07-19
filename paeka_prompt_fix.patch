@@ -1,0 +1,78 @@
+# =============================================================================
+# PAEKA — system prompt fix: disambiguate deepagents' built-in scratchpad
+# tools from the real Obsidian tools
+# =============================================================================
+#
+# PREREQUISITE: applies on top of BOTH previous patches (wiki/healing, then
+# Obsidian Phase A). Apply those first if you haven't already.
+#
+# WHAT THIS FIXES
+#   Observed bug: asked to "check your obsidian tools", the model called
+#   the built-in `ls` tool instead of `obsidian_list_vault`. `ls` (and
+#   read_file/write_file/edit_file/todos) are deepagents' own built-in
+#   tools -- an ephemeral, per-thread scratchpad for the model's own
+#   planning, entirely separate from the real obsidian_* tools and from
+#   the user's actual vault. The system prompt never told the model this
+#   distinction existed, so nothing stopped it from reaching for the
+#   generically-named `ls` when asked about "files"/"the vault"/"your
+#   tools". This patch adds an explicit paragraph to both the base
+#   system prompt and the Obsidian addendum making the distinction
+#   unambiguous.
+#
+# WHAT'S IN THIS PATCH
+#   Modified:
+#     backend/agent/deep_orchestrator.py   two added paragraphs in
+#                                           _SYSTEM_PROMPT and
+#                                           _OBSIDIAN_PROMPT_ADDENDUM;
+#                                           no code/logic changes, no new
+#                                           tests needed (nothing new to
+#                                           unit test -- this is prompt
+#                                           text only)
+#
+# HOW TO APPLY
+#   git apply --check paeka_prompt_fix.patch   # dry run first
+#   git apply paeka_prompt_fix.patch
+#
+# TEST STATUS
+#   Re-ran tests/unit/test_deep_orchestrator.py (32/32 passing) to confirm
+#   the prompt-text change doesn't break anything -- no test asserts exact
+#   prompt content, so this is a pure behavior-only change validated by
+#   your own next conversation with the model, not by these tests.
+# =============================================================================
+
+diff --git a/backend/agent/deep_orchestrator.py b/backend/agent/deep_orchestrator.py
+index 73f8b29..61ce523 100644
+--- a/backend/agent/deep_orchestrator.py
++++ b/backend/agent/deep_orchestrator.py
+@@ -480,6 +480,18 @@ Guidelines:
+ - Be explicit about uncertainty. Cite sources when you can.
+ - If a tool call is rejected by the human, explain why you were going to use \
+ it and offer alternatives.
++
++IMPORTANT -- you also have built-in file tools (ls, read_file, write_file, \
++edit_file, and a todo list) that did not come from the list above. These \
++operate on your own private, ephemeral scratchpad for planning within this \
++conversation only -- they are NOT connected to the user's Obsidian vault, \
++the wiki, or any real files on disk, and nothing written there persists or \
++is visible to the user. If the user asks you to check, list, read, or \
++search "your tools", "the filesystem", "the vault", or anything file-shaped, \
++that almost always means the numbered tools above (especially obsidian_* if \
++available, see below) -- not ls/read_file/write_file. Reach for those built-in \
++file tools only for your own multi-step task planning, never as a stand-in \
++for the user's actual files.
+ """
+ 
+ _OBSIDIAN_PROMPT_ADDENDUM = """
+@@ -493,6 +505,12 @@ These do not require approval.
+ explicitly asks you to save or write something into their vault. Human \
+ approval is required before this executes. Never write to the vault \
+ unprompted -- these are the user's personal notes, not agent scratch space.
++
++Reminder: your built-in ls/read_file/write_file/edit_file tools are your \
++own private scratchpad, NOT the vault. "Check your Obsidian tools" or "list \
++the vault" means obsidian_list_vault, not ls. If you're unsure which the \
++user means, prefer the obsidian_* tools -- they're almost always what's \
++actually being asked for.
+ """
+ 
+ _INTERRUPT_ON: dict[str, bool] = {

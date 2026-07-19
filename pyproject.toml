@@ -89,7 +89,17 @@ dependencies = [
     "langgraph>=0.2.0",
     "langchain-core>=1.4.8",
     "langchain>=1.3.11",
-    "deepagents>=0.6.12",
+    # [quickjs] extra pulls in langchain-quickjs (>=0.3.2), which provides
+    # CodeInterpreterMiddleware for "dynamic subagents" -- the deep
+    # orchestrator's model can write short JS orchestration scripts that
+    # dispatch subagents via a task() global instead of one task-tool call
+    # per dispatch. See backend/agent/deep_orchestrator.py::_build_middleware().
+    # langchain-quickjs itself is pure Python, but its native quickjs-rs
+    # backend only ships prebuilt wheels for a subset of CPython
+    # versions/platforms -- if none matches, the import fails at runtime
+    # and DeepOrchestrator degrades gracefully (logs + skips), it does not
+    # crash the app. See that function's docstring for details.
+    "deepagents[quickjs]>=0.6.12",
 
     # -- ReAct loop: native function calling via Ollama directly ----------
     # [MIGRATION] litellm removed -- it was an extra abstraction layer that
