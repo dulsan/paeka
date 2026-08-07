@@ -49,6 +49,19 @@ class LLMSettings(BaseModel):
     stream: bool = True
     request_timeout: int = 180
 
+    # Approximate context window (in tokens) for `model`, i.e. Ollama's
+    # `num_ctx`. Check your Modelfile (`ollama show paeka-qwen --modelfile`)
+    # for the actual configured value -- Ollama silently defaults to a much
+    # smaller window (commonly 2048-4096) if a custom model doesn't set
+    # `PARAMETER num_ctx` explicitly, so don't assume this default is right
+    # for your setup. Used only to derive a safe SummarizationMiddleware
+    # trigger threshold (see backend/agent/deep_orchestrator.py's
+    # _build_summarization_middleware()) -- getting this wrong doesn't
+    # crash anything, it just makes summarization trigger too early (extra
+    # summarization calls) or too late (risk of hitting the model's real
+    # context limit first).
+    context_window: int = 8192
+
     system_prompt: str = "You are PAEKA, a helpful AI assistant."
 
 

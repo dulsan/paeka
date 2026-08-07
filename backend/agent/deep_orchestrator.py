@@ -529,17 +529,78 @@ _INTERRUPT_ON: dict[str, bool] = {
 _TOOL_HEALING_MAX_ATTEMPTS = 3
 
 
-def _build_middleware(subagents: list[dict]) -> list:
+def _summarization_trigger_tokens(context_window: int, max_tokens: int, safety_margin: int = 512) -> int:
+    """
+    Pure calculation, kept separate from _build_summarization_middleware()
+    so it's testable without reaching into SummarizationMiddleware's
+    internals (its `trigger` config is delegated to a private
+    langchain-core helper, not a stable public attribute -- not something
+    to assert against directly).
+    """
+    return max(512, context_window - max_tokens - safety_margin)
+
+
+def _build_summarization_middleware(settings, model):
+    """
+    A SummarizationMiddleware instance tuned for this deployment's actual
+    (approximate) context window, overriding create_deep_agent()'s
+    default in place (matches by .name -- see _apply_custom_middleware in
+    deepagents.graph, verified against the 0.7.0 source).
+
+    Trigger is an absolute token count, not a fraction of the context
+    window: fraction-based triggers rely on the middleware correctly
+    knowing the model's real context size, which for a locally-served
+    Ollama model isn't something this codebase can introspect reliably
+    (see LLMSettings.context_window's docstring -- it's a configured
+    approximation, not a measured value). An absolute count with an
+    explicit safety margin degrades more predictably if that estimate is
+    off in either direction.
+
+    summary_prompt is deliberately left at deepagents' default rather
+    than a custom research-specific one -- its docstring flags the
+    `<messages>` marker as a load-bearing contract with upstream
+    langchain, and hand-rolling a replacement without being certain of
+    that contract risks silently breaking summarization rather than
+    tuning it.
+    """
+    from deepagents.backends import StateBackend
+    from deepagents.middleware.summarization import SummarizationMiddleware
+
+    trigger_tokens = _summarization_trigger_tokens(settings.llm.context_window, settings.llm.max_tokens)
+    logger.info(
+        "deep_orchestrator.summarization_configured",
+        context_window=settings.llm.context_window,
+        max_tokens=settings.llm.max_tokens,
+        trigger_tokens=trigger_tokens,
+    )
+    return SummarizationMiddleware(
+        model=model,
+        backend=StateBackend(),
+        trigger=("tokens", trigger_tokens),
+    )
+
+
+def _build_middleware(subagents: list[dict], settings, model) -> list:
     """
     Assemble the orchestrator's middleware stack.
 
-    Always includes ToolHealingMiddleware (bounded, LLM-driven tool-call
-    recovery -- see backend/agent/tool_healing.py). Adds dynamic-subagent
-    dispatch (a QuickJS code interpreter the model can write short
-    orchestration scripts against, calling a built-in task() global to
-    fan out to `subagents` without one task-tool call per dispatch) when
-    both langchain-quickjs is installed AND there's at least one subagent
-    to dispatch to -- dynamic dispatch is pointless with none.
+    Always includes:
+    - ToolHealingMiddleware (bounded, LLM-driven tool-call recovery --
+      see backend/agent/tool_healing.py).
+    - TodoListMiddleware (deepagents 0.7 made this opt-in rather than
+      default -- re-enabled explicitly here since Paeka matches
+      LangChain's own stated criteria for keeping it: a UI-facing
+      surface where a visible plan matters, doing multi-step RAG).
+    - A SummarizationMiddleware tuned to this deployment's configured
+      context window (overrides create_deep_agent()'s untuned default
+      in place -- see _build_summarization_middleware()).
+
+    Adds dynamic-subagent dispatch (a QuickJS code interpreter the model
+    can write short orchestration scripts against, calling a built-in
+    task() global to fan out to `subagents` without one task-tool call
+    per dispatch) when both langchain-quickjs is installed AND there's at
+    least one subagent to dispatch to -- dynamic dispatch is pointless
+    with none.
 
     Degrades gracefully (logs and skips) if langchain-quickjs isn't
     installed, matching this codebase's existing pattern for optional
@@ -564,8 +625,13 @@ def _build_middleware(subagents: list[dict]) -> list:
     dispatch.
     """
     from backend.agent.tool_healing import ToolHealingMiddleware
+    from langchain.agents.middleware import TodoListMiddleware
 
-    middleware: list = [ToolHealingMiddleware(max_attempts=_TOOL_HEALING_MAX_ATTEMPTS)]
+    middleware: list = [
+        ToolHealingMiddleware(max_attempts=_TOOL_HEALING_MAX_ATTEMPTS),
+        TodoListMiddleware(),
+        _build_summarization_middleware(settings, model),
+    ]
 
     if not subagents:
         logger.info("deep_orchestrator.dynamic_subagents_skipped", reason="no subagents registered")
@@ -661,7 +727,7 @@ class DeepOrchestrator:
             )
 
         checkpointer = MemorySaver()
-        middleware = _build_middleware(subagents=subagents)
+        middleware = _build_middleware(subagents=subagents, settings=settings, model=chat_ollama)
 
         system_prompt = _SYSTEM_PROMPT
         if settings.obsidian.enabled:

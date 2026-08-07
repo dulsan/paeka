@@ -90,31 +90,51 @@ async def test_qdrant_ingest_returns_result_on_success():
 # _build_middleware
 # ---------------------------------------------------------------------------
 
+def _fake_llm_settings(**overrides):
+    from types import SimpleNamespace
+    defaults = dict(context_window=8192, max_tokens=4096)
+    defaults.update(overrides)
+    return SimpleNamespace(llm=SimpleNamespace(**defaults))
+
+
 def test_build_middleware_always_includes_tool_healing():
-    middleware = _build_middleware(subagents=[])
+    middleware = _build_middleware(subagents=[], settings=_fake_llm_settings(), model="ollama:test-model")
     assert any(isinstance(m, ToolHealingMiddleware) for m in middleware)
+
+
+def test_build_middleware_always_includes_todo_list():
+    from langchain.agents.middleware import TodoListMiddleware
+    middleware = _build_middleware(subagents=[], settings=_fake_llm_settings(), model="ollama:test-model")
+    assert any(isinstance(m, TodoListMiddleware) for m in middleware)
+
+
+def test_build_middleware_always_includes_summarization():
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    middleware = _build_middleware(subagents=[], settings=_fake_llm_settings(), model="ollama:test-model")
+    assert any(isinstance(m, SummarizationMiddleware) for m in middleware)
 
 
 def test_build_middleware_skips_code_interpreter_when_no_subagents():
     # No subagents registered -- dynamic dispatch has nothing to fan out
-    # to, so the middleware list should be tool-healing only regardless
-    # of whether langchain-quickjs is installed.
-    middleware = _build_middleware(subagents=[])
-    assert len(middleware) == 1
+    # to, so the middleware list should be the three base entries
+    # (tool-healing, todos, summarization) regardless of whether
+    # langchain-quickjs is installed.
+    middleware = _build_middleware(subagents=[], settings=_fake_llm_settings(), model="ollama:test-model")
+    assert len(middleware) == 3
     assert isinstance(middleware[0], ToolHealingMiddleware)
 
 
 def test_build_middleware_degrades_gracefully_without_quickjs():
     """If langchain_quickjs isn't importable, DeepOrchestrator must not
-    crash -- it should log and fall back to tool-healing only."""
+    crash -- it should log and fall back to the three base entries."""
     fake_subagents = [{"name": "rag_researcher", "description": "d", "graph": object()}]
 
     # Simulate the import failing regardless of whether the real package
     # happens to be installed in this environment.
     with patch.dict(sys.modules, {"langchain_quickjs": None}):
-        middleware = _build_middleware(subagents=fake_subagents)
+        middleware = _build_middleware(subagents=fake_subagents, settings=_fake_llm_settings(), model="ollama:test-model")
 
-    assert len(middleware) == 1
+    assert len(middleware) == 3
     assert isinstance(middleware[0], ToolHealingMiddleware)
 
 
@@ -130,11 +150,31 @@ def test_build_middleware_adds_code_interpreter_when_quickjs_available():
     fake_module.CodeInterpreterMiddleware = _FakeCodeInterpreterMiddleware
 
     with patch.dict(sys.modules, {"langchain_quickjs": fake_module}):
-        middleware = _build_middleware(subagents=fake_subagents)
+        middleware = _build_middleware(subagents=fake_subagents, settings=_fake_llm_settings(), model="ollama:test-model")
 
-    assert len(middleware) == 2
+    assert len(middleware) == 4
     assert isinstance(middleware[0], ToolHealingMiddleware)
-    assert isinstance(middleware[1], _FakeCodeInterpreterMiddleware)
+    assert isinstance(middleware[-1], _FakeCodeInterpreterMiddleware)
+
+
+def test_summarization_trigger_tokens_derives_from_context_window():
+    from backend.agent.deep_orchestrator import _summarization_trigger_tokens
+    # 8192 - 4096 - 512 safety margin = 3584
+    assert _summarization_trigger_tokens(context_window=8192, max_tokens=4096) == 3584
+
+
+def test_summarization_trigger_tokens_floors_at_512():
+    from backend.agent.deep_orchestrator import _summarization_trigger_tokens
+    # A tiny context window shouldn't produce a negative or zero trigger.
+    assert _summarization_trigger_tokens(context_window=1000, max_tokens=4096) == 512
+
+
+def test_build_summarization_middleware_constructs_without_error():
+    from backend.agent.deep_orchestrator import _build_summarization_middleware
+    from deepagents.middleware.summarization import SummarizationMiddleware
+
+    mw = _build_summarization_middleware(_fake_llm_settings(context_window=8192, max_tokens=4096), "ollama:test-model")
+    assert isinstance(mw, SummarizationMiddleware)
 
 
 # ---------------------------------------------------------------------------

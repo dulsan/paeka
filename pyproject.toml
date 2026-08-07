@@ -99,7 +99,14 @@ dependencies = [
     # versions/platforms -- if none matches, the import fails at runtime
     # and DeepOrchestrator degrades gracefully (logs + skips), it does not
     # crash the app. See that function's docstring for details.
-    "deepagents[quickjs]>=0.6.12",
+    #
+    # >=0.7.0: v0.7 removed deepagents' own hidden base system prompt
+    # (we already supply a full custom one, so this only drops overhead),
+    # trimmed built-in tool descriptions, made TodoListMiddleware opt-in
+    # rather than default (re-enabled explicitly below), and made
+    # overriding base-stack middleware by name first-class (used for the
+    # SummarizationMiddleware tuning in _build_middleware()).
+    "deepagents[quickjs]>=0.7.0",
 
     # -- ReAct loop: native function calling via Ollama directly ----------
     # [MIGRATION] litellm removed -- it was an extra abstraction layer that
