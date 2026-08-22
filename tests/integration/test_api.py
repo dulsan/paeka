@@ -1,8 +1,14 @@
 """
 tests/integration/test_api.py
 ==============================
-Integration tests — FastAPI test client with mocked LLM and in-memory SQLite.
-No GPU, no Weaviate, no SGLang required to run these.
+Integration tests — FastAPI test client with mocked LLM and a real
+Postgres-backed Database (pgembed).
+
+[MIGRATION] "in-memory SQLite" is no longer accurate -- Database is
+Postgres-backed now (see tests/conftest.py for the shared-cluster/
+per-test-database fixture pattern this file uses via `client`'s
+pg_data_dir/unique_db_name parameters). No GPU, no Qdrant, no SGLang
+required to run these -- a real (but fast, ephemeral) Postgres is.
 """
 
 from __future__ import annotations
@@ -21,8 +27,8 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def client():
-    """Async test client with mocked LLM and in-memory DB."""
+async def client(pg_data_dir, unique_db_name):
+    """Async test client with mocked LLM and a real Postgres-backed DB."""
     # Patch get_settings before importing the app
     with patch("backend.shared.config.get_settings") as mock_settings:
         from backend.shared.config import (
@@ -35,7 +41,7 @@ async def client():
         settings.app = AppSettings()
         settings.server = ServerSettings()
         settings.llm = LLMSettings()
-        settings.database = DatabaseSettings(sqlite_path=":memory:")
+        settings.database = DatabaseSettings(pg_data_dir=pg_data_dir, pg_database=unique_db_name)
         settings.memory = MemorySettings(enabled=False)
         settings.retrieval = RetrievalSettings(enabled=False)
         settings.ingestion = IngestionSettings()
@@ -70,7 +76,7 @@ async def client():
         app = create_app()
 
         # Wire state manually (bypass lifespan)
-        db = Database(":memory:")
+        db = Database(pg_data_dir, database=unique_db_name)
         await db.connect()
 
         mock_llm = MagicMock()

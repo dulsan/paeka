@@ -3,13 +3,16 @@ tests/unit/test_wiki_builder.py
 =================================
 Unit tests for backend.knowledge.wiki_builder:
 
-- The read-only tools (_build_tools) against a real (temp-file) SQLite
+- The read-only tools (_build_tools) against a real Postgres-backed
   Database + KnowledgeGraphRepository -- these are the maintainer agent's
   only way to see the corpus, so their correctness matters more than most
   of the surrounding wiring.
 - WikiBuilder.run()'s post-run bookkeeping (page discovery, missing-index
   warning) against a fake agent that just writes files, without needing a
   real LLM or FilesystemBackend.
+
+[MIGRATION] Database is Postgres-backed now (pgembed) -- see
+tests/conftest.py for the shared-cluster/per-test-database fixture pattern.
 """
 
 from __future__ import annotations
@@ -24,8 +27,8 @@ from backend.shared.database import Database
 
 
 @pytest.fixture()
-async def db(tmp_path):
-    database = Database(str(tmp_path / "test.db"))
+async def db(pg_data_dir, unique_db_name):
+    database = Database(pg_data_dir, database=unique_db_name)
     await database.connect()
     yield database
     await database.close()

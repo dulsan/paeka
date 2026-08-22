@@ -1,0 +1,77 @@
+diff --git a/main.py b/main.py
+index 4080ff0..ebf7a68 100644
+--- a/main.py
++++ b/main.py
+@@ -45,6 +45,36 @@ _run_server() rather than ever using the unresolved defaults itself.
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import sys
++
++if sys.platform == "win32":
++    # [FIX] psycopg's async support (used throughout backend/shared/
++    # database.py -- every Database/PgStore call) cannot run under
++    # Windows' default ProactorEventLoop. Confirmed directly, running the
++    # real app on Windows for the first time:
++    #   psycopg.InterfaceError: Psycopg cannot use the 'ProactorEventLoop'
++    #   to run in async mode.
++    # ProactorEventLoop uses IOCP and doesn't implement add_reader/
++    # add_writer, which psycopg's async I/O needs. SelectorEventLoop
++    # supports them -- this is the exact policy fix psycopg's own docs
++    # recommend for this case.
++    #
++    # Set at true module-import time (not inside _run_server()) so it
++    # applies no matter how the app is launched -- `python main.py`,
++    # `uv run python main.py`, or `uv run uvicorn main:app` directly
++    # (scripts/start_fixed.ps1 uses the last form, which imports this
++    # module without ever calling _run_server()).
++    #
++    # Safe to switch process-wide: SelectorEventLoop's one real gap on
++    # Windows is asyncio's *native* subprocess primitives
++    # (create_subprocess_exec, loop.subprocess_exec) -- confirmed nothing
++    # in this codebase uses those. pgembed and the pg_dump snapshot
++    # helper (backend/retrieval/pg_store.py) both shell out via plain
++    # subprocess.run() inside asyncio.to_thread(), which works under any
++    # event loop regardless of policy.
++    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
++
+ import typer
+ 
+ from backend.api.app import create_app
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ff1079a..202d7e6 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -30,10 +30,31 @@ constructing Database(":memory:") directly.
+ 
+ from __future__ import annotations
+ 
++import sys
+ import uuid
+ 
+ import pytest
+ 
++if sys.platform == "win32":
++    import asyncio
++
++    # [FIX] Same Windows-only fix as main.py, for the same reason: psycopg's
++    # async support (exercised directly by every test in this suite that
++    # touches Database/PgStore) cannot run under Windows' default
++    # ProactorEventLoop. Needed here separately because tests import
++    # backend.shared.database directly and never import main.py, so
++    # main.py's own fix never runs for a pytest session. See main.py for
++    # the full explanation (ProactorEventLoop lacks add_reader/add_writer;
++    # SelectorEventLoop has them and is safe here since nothing in this
++    # codebase uses asyncio's native subprocess primitives).
++    #
++    # pytest-asyncio (asyncio_mode = "auto", see pyproject.toml) looks for
++    # a fixture named exactly `event_loop_policy` to override its default
++    # -- this is the documented extension point, not a private API.
++    @pytest.fixture(scope="session")
++    def event_loop_policy():
++        return asyncio.WindowsSelectorEventLoopPolicy()
++
+ 
+ @pytest.fixture(scope="session")
+ def pg_data_dir(tmp_path_factory) -> str:

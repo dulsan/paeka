@@ -8,11 +8,22 @@ POST   /api/conversations
 GET    /api/conversations/{id}
 PATCH  /api/conversations/{id}
 DELETE /api/conversations/{id}
+
+[FIX] created_at/updated_at were typed `str` on these response models --
+an assumption left over from SQLite, which returns TEXT for datetime('now')
+values with no native datetime type. Postgres's TIMESTAMPTZ columns come
+back as real `datetime.datetime` objects via psycopg's automatic type
+mapping (confirmed directly: this raised a real pydantic ValidationError
+running the API for the first time against Postgres, not a hypothetical).
+Typed as `datetime` now -- FastAPI/Pydantic still serialize these to
+ISO8601 strings in the JSON response, so this is a pure bugfix with no
+wire-format change for API clients.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -26,15 +37,15 @@ router = APIRouter(tags=["conversations"])
 class ConversationOut(BaseModel):
     id: str
     title: str
-    created_at: str
-    updated_at: str
+    created_at: datetime
+    updated_at: datetime
 
 
 class MessageOut(BaseModel):
     id: str
     role: str
     content: str
-    created_at: str
+    created_at: datetime
 
 
 class ConversationDetailOut(ConversationOut):

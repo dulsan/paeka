@@ -4,9 +4,9 @@ backend/ingestion/pipeline.py
 Document ingestion pipeline.
 
 Fixes applied:
-  [FIX-IMPORT] weaviate_store no longer exists (weaviate-client was removed
-               from pyproject.toml during the Qdrant migration). Import and
-               type hints updated to QdrantStore.
+  [MIGRATION]  qdrant_store no longer exists (consolidated into a single
+               Postgres instance -- see backend/retrieval/pg_store.py).
+               Import and type hints updated to PgStore.
 
   [FIX-AWAIT]  Four calls to async store methods were missing await:
                delete_document_chunks() x3, upsert_chunks() x1. The
@@ -17,8 +17,8 @@ Fixes applied:
                The three missing awaits on delete_document_chunks() would
                not raise, but would silently no-op: the coroutine gets
                created and immediately garbage collected without ever
-               running, so old chunks never actually get deleted from
-               Qdrant on re-ingest or document deletion.
+               running, so old chunks never actually get deleted on
+               re-ingest or document deletion.
 
   [FIX-ASYNC]  parse_file() is a synchronous, CPU-bound call (5-60s for
                dense PDFs via Docling). It was called directly inside
@@ -53,7 +53,7 @@ from backend.ingestion.parsers.dispatcher import content_hash, parse_file
 from backend.ingestion.repository import DocumentRepository
 from backend.retrieval.chunker import TextChunk, chunk_document, chunk_text
 from backend.retrieval.embedder import Embedder
-from backend.retrieval.qdrant_store import QdrantStore
+from backend.retrieval.pg_store import PgStore
 from backend.shared.config import IngestionSettings, RetrievalSettings
 from backend.shared.database import Database
 
@@ -64,7 +64,7 @@ class IngestionPipeline:
     def __init__(
         self,
         db: Database,
-        store: QdrantStore,
+        store: PgStore,
         embedder: Embedder,
         retrieval_settings: RetrievalSettings,
         ingestion_settings: IngestionSettings,
@@ -346,7 +346,7 @@ class IngestionPipeline:
             """
             INSERT INTO document_versions
                 (id, document_id, version, filename, content_hash, chunk_count, retired_at)
-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+            VALUES (?, ?, ?, ?, ?, ?, now())
             """,
             (uuid.uuid4().hex, doc.id, doc.version, doc.filename,
              doc.content_hash, doc.chunk_count),

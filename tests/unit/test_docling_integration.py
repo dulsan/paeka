@@ -182,15 +182,16 @@ def test_hybrid_chunker_produces_text_chunks():
 
 
 @pytest.mark.anyio
-async def test_pipeline_uses_hybrid_chunker_for_docling():
+async def test_pipeline_uses_hybrid_chunker_for_docling(pg_data_dir, unique_db_name):
     """Pipeline should take the HybridChunker path for Docling documents."""
     from backend.ingestion.pipeline import IngestionPipeline
     from backend.ingestion.parsers.base import ParsedDocument, DocumentElement, ElementType
     from backend.shared.config import RetrievalSettings, IngestionSettings
     from backend.shared.database import Database
 
-    # Minimal mocks
-    db = Database(":memory:")
+    # [MIGRATION] Database is Postgres-backed now (pgembed) -- ":memory:"
+    # no longer applies, see tests/conftest.py.
+    db = Database(pg_data_dir, database=unique_db_name)
     await db.connect()
 
     store = MagicMock()

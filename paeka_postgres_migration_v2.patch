@@ -1,0 +1,2274 @@
+diff --git a/backend/api/app.py b/backend/api/app.py
+index c4eaa53..5052e8b 100644
+--- a/backend/api/app.py
++++ b/backend/api/app.py
+@@ -52,8 +52,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+     logger.info("Starting PAEKA v%s [mode=%s] [observability=%s]",
+                 settings.app.version, settings.deploy.mode, observability_active)
+ 
+-    # 1. Database
+-    db = Database(settings.database.sqlite_path)
++    # 1. Database (single consolidated Postgres instance via pgembed --
++    # replaces SQLite; vectors and full-text search share this instance
++    # too, see backend/retrieval/pg_store.py)
++    db = Database(settings.database.pg_data_dir, database=settings.database.pg_database)
+     await db.connect()
+     app.state.db = db
+ 
+@@ -135,7 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+     else:
+         logger.info("Web search disabled (set PAEKA_TOOLS__WEB_SEARCH_ENABLED=true to enable)")
+ 
+-    # 6. Retrieval + Agentic RAG pipeline (Qdrant)
++    # 6. Retrieval + Agentic RAG pipeline (Postgres/pgvector)
+     app.state.retrieval      = None
+     app.state.ingestion      = None
+     app.state.vector_store   = None
+@@ -147,7 +149,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+         try:
+             from backend.retrieval.embedder import get_embedder
+             from backend.retrieval.reranker import get_reranker
+-            from backend.retrieval.qdrant_store import QdrantStore
++            from backend.retrieval.pg_store import PgStore
+             from backend.retrieval.engine import RetrievalEngine
+             from backend.ingestion.pipeline import IngestionPipeline
+             from backend.agent.graph import AgenticRAGPipeline
+@@ -158,8 +160,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+             reranker = get_reranker(settings.retrieval.reranker_model,
+                                     settings.retrieval.reranker_device)
+ 
+-            qdrant_url = getattr(settings.retrieval, "qdrant_url", "http://localhost:6333")
+-            store = QdrantStore(url=qdrant_url, vector_dim=embedder.dim)
++            store = PgStore(db, vector_dim=embedder.dim)
+             await store.connect()
+ 
+             app.state.vector_store = store
+@@ -175,7 +176,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+                 web_client=app.state.web_client,
+                 max_hops=settings.retrieval.max_hops,
+             )
+-            logger.info("Retrieval + Agentic RAG pipeline ready (Qdrant).")
++            logger.info("Retrieval + Agentic RAG pipeline ready (Postgres/pgvector).")
+         except Exception as exc:
+             logger.error("Retrieval init failed: %s", exc)
+             logger.warning("Continuing without retrieval.")
+diff --git a/backend/api/routes/conversations.py b/backend/api/routes/conversations.py
+index 38bfec3..7227549 100644
+--- a/backend/api/routes/conversations.py
++++ b/backend/api/routes/conversations.py
+@@ -8,11 +8,22 @@ POST   /api/conversations
+ GET    /api/conversations/{id}
+ PATCH  /api/conversations/{id}
+ DELETE /api/conversations/{id}
++
++[FIX] created_at/updated_at were typed `str` on these response models --
++an assumption left over from SQLite, which returns TEXT for datetime('now')
++values with no native datetime type. Postgres's TIMESTAMPTZ columns come
++back as real `datetime.datetime` objects via psycopg's automatic type
++mapping (confirmed directly: this raised a real pydantic ValidationError
++running the API for the first time against Postgres, not a hypothetical).
++Typed as `datetime` now -- FastAPI/Pydantic still serialize these to
++ISO8601 strings in the JSON response, so this is a pure bugfix with no
++wire-format change for API clients.
+ """
+ 
+ from __future__ import annotations
+ 
+ import logging
++from datetime import datetime
+ 
+ from fastapi import APIRouter, HTTPException, Request
+ from pydantic import BaseModel
+@@ -26,15 +37,15 @@ router = APIRouter(tags=["conversations"])
+ class ConversationOut(BaseModel):
+     id: str
+     title: str
+-    created_at: str
+-    updated_at: str
++    created_at: datetime
++    updated_at: datetime
+ 
+ 
+ class MessageOut(BaseModel):
+     id: str
+     role: str
+     content: str
+-    created_at: str
++    created_at: datetime
+ 
+ 
+ class ConversationDetailOut(ConversationOut):
+diff --git a/backend/api/routes/documents.py b/backend/api/routes/documents.py
+index 2a5e47a..ed4c788 100644
+--- a/backend/api/routes/documents.py
++++ b/backend/api/routes/documents.py
+@@ -35,6 +35,7 @@ from __future__ import annotations
+ import asyncio
+ import logging
+ import mimetypes
++from datetime import datetime
+ from pathlib import Path
+ 
+ from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+@@ -94,8 +95,8 @@ class DocumentOut(BaseModel):
+     chunk_count: int
+     parser_used: str | None
+     version: int
+-    created_at: str
+-    updated_at: str
++    created_at: datetime
++    updated_at: datetime
+ 
+ 
+ class ChunkOut(BaseModel):
+diff --git a/backend/ingestion/pipeline.py b/backend/ingestion/pipeline.py
+index 1e3f197..2189cec 100644
+--- a/backend/ingestion/pipeline.py
++++ b/backend/ingestion/pipeline.py
+@@ -4,9 +4,9 @@ backend/ingestion/pipeline.py
+ Document ingestion pipeline.
+ 
+ Fixes applied:
+-  [FIX-IMPORT] weaviate_store no longer exists (weaviate-client was removed
+-               from pyproject.toml during the Qdrant migration). Import and
+-               type hints updated to QdrantStore.
++  [MIGRATION]  qdrant_store no longer exists (consolidated into a single
++               Postgres instance -- see backend/retrieval/pg_store.py).
++               Import and type hints updated to PgStore.
+ 
+   [FIX-AWAIT]  Four calls to async store methods were missing await:
+                delete_document_chunks() x3, upsert_chunks() x1. The
+@@ -17,8 +17,8 @@ Fixes applied:
+                The three missing awaits on delete_document_chunks() would
+                not raise, but would silently no-op: the coroutine gets
+                created and immediately garbage collected without ever
+-               running, so old chunks never actually get deleted from
+-               Qdrant on re-ingest or document deletion.
++               running, so old chunks never actually get deleted on
++               re-ingest or document deletion.
+ 
+   [FIX-ASYNC]  parse_file() is a synchronous, CPU-bound call (5-60s for
+                dense PDFs via Docling). It was called directly inside
+@@ -53,7 +53,7 @@ from backend.ingestion.parsers.dispatcher import content_hash, parse_file
+ from backend.ingestion.repository import DocumentRepository
+ from backend.retrieval.chunker import TextChunk, chunk_document, chunk_text
+ from backend.retrieval.embedder import Embedder
+-from backend.retrieval.qdrant_store import QdrantStore
++from backend.retrieval.pg_store import PgStore
+ from backend.shared.config import IngestionSettings, RetrievalSettings
+ from backend.shared.database import Database
+ 
+@@ -64,7 +64,7 @@ class IngestionPipeline:
+     def __init__(
+         self,
+         db: Database,
+-        store: QdrantStore,
++        store: PgStore,
+         embedder: Embedder,
+         retrieval_settings: RetrievalSettings,
+         ingestion_settings: IngestionSettings,
+@@ -346,7 +346,7 @@ class IngestionPipeline:
+             """
+             INSERT INTO document_versions
+                 (id, document_id, version, filename, content_hash, chunk_count, retired_at)
+-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
++            VALUES (?, ?, ?, ?, ?, ?, now())
+             """,
+             (uuid.uuid4().hex, doc.id, doc.version, doc.filename,
+              doc.content_hash, doc.chunk_count),
+diff --git a/backend/knowledge/refinement.py b/backend/knowledge/refinement.py
+index aa5264f..58eaaec 100644
+--- a/backend/knowledge/refinement.py
++++ b/backend/knowledge/refinement.py
+@@ -212,7 +212,7 @@ class GraphRefiner:
+                 and new_type != node.entity_type
+             ):
+                 await self._repo._db.execute(
+-                    "UPDATE kg_nodes SET entity_type=?, updated_at=datetime('now') WHERE id=?",
++                    "UPDATE kg_nodes SET entity_type=?, updated_at=now() WHERE id=?",
+                     (new_type, node.id),
+                 )
+                 logger.debug(
+diff --git a/backend/mcp/server.py b/backend/mcp/server.py
+index dd1ab5f..0518198 100644
+--- a/backend/mcp/server.py
++++ b/backend/mcp/server.py
+@@ -6,14 +6,17 @@ FastMCP server exposing PAEKA's tools over the MCP protocol.
+ Mounted directly inside the FastAPI app at /mcp (same process, no subprocess).
+ ReActGraph discovers and calls these tools via backend/mcp/client.py.
+ 
+-Tool naming: qdrant_search / qdrant_ingest / qdrant_snapshot
+-  (renamed from the original weaviate_* naming used during the Weaviate
+-  prototype phase, since this is the first time these files are actually
+-  landing in the repository -- Qdrant has been the vector store since the
+-  migration, so the tool names should reflect that from day one.)
++[MIGRATION] Tool names (qdrant_search / qdrant_ingest / qdrant_snapshot)
++are kept as-is even though Qdrant itself is retired -- the underlying
++store is now the app's own consolidated Postgres instance via pgvector
++(see backend/retrieval/pg_store.py). Renaming the tools would also
++require updating backend/agent/deep_orchestrator.py's HITL-gating dict
++(keyed by tool name) and backend/tools/schemas.py's tool-category list,
++for no functional benefit -- same precedent as chunks.weaviate_id staying
++put in backend/shared/database.py.
+ 
+ Service injection: configure() is called once from app.py's lifespan after
+-all services (Qdrant store, embedder, LLM) are initialised.
++all services (Postgres-backed vector store, embedder, LLM) are initialised.
+ """
+ 
+ from __future__ import annotations
+@@ -46,17 +49,26 @@ mcp = FastMCP(
+     # at all) has no functional downside for that usage pattern.
+     stateless_http=True,
+     instructions=(
+-        "You are connected to the PAEKA local knowledge assistant. "
+-        "Use qdrant_search to retrieve information from the local knowledge base. "
+-        "Use qdrant_ingest to add new information. "
+-        "Use graph_search to explore relationships between entities multiple "
+-        "hops apart in the knowledge graph (e.g. 'how is X related to Y'). "
+-        "Use web_search when you need current information not in the knowledge base."
++        "You are connected to PAEKA's hybrid GraphRAG knowledge store -- a place "
++        "the user deliberately curates with research and engineering knowledge "
++        "they want you to have, separate from anything you already know. "
++        "Use qdrant_search for semantic/keyword recall over that curated content. "
++        "Use graph_search when the question is about how entities relate to each "
++        "other multiple hops apart (e.g. 'how is X related to Y'), not just "
++        "'what is X'. Use qdrant_ingest when the user gives you something they "
++        "want remembered permanently. "
++        "Use web_search only when the answer isn't in the knowledge base at all."
+     ),
+ )
+ 
+ # Service handles injected by configure() at FastAPI startup
+-_store    = None   # QdrantStore
++_store    = None   # PgStore -- tool names below (qdrant_search etc.) kept
++                    # as-is on purpose: backend/agent/deep_orchestrator.py
++                    # hard-codes "qdrant_ingest" as both a call_tool()
++                    # string and a HITL-gating dict key, so renaming here
++                    # would require touching that gating logic too for zero
++                    # functional benefit -- same reasoning as chunks.weaviate_id
++                    # staying put in backend/shared/database.py.
+ _embedder = None   # Embedder
+ _llm      = None   # LLMProvider
+ _web      = None   # WebSearchClient | None
+@@ -78,20 +90,24 @@ def configure(
+     _web      = web_client
+     _falkor   = falkor
+     logger.info(
+-        "MCP server configured: qdrant=%s embedder=%s llm=%s web=%s graph=%s",
++        "MCP server configured: pg_store=%s embedder=%s llm=%s web=%s graph=%s",
+         _store is not None, _embedder is not None, _llm is not None,
+         _web is not None, _falkor is not None,
+     )
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Tool: Qdrant semantic search
++# Tool: semantic search (Postgres/pgvector under the hood)
+ # ---------------------------------------------------------------------------
+ 
+ @mcp.tool()
+ async def qdrant_search(query: str, limit: int = 5, collection: str = "chunks") -> str:
+     """
+-    Perform a semantic vector search across the local Qdrant knowledge base.
++    Perform a semantic vector search across the local knowledge base.
++
++    [MIGRATION] Now backed by pgvector inside PAEKA's own Postgres
++    instance rather than a separate Qdrant service -- tool name kept
++    as-is, see the _store comment above for why.
+ 
+     Returns the most relevant text passages from ingested documents,
+     ranked by cosine similarity to the query.
+@@ -99,10 +115,10 @@ async def qdrant_search(query: str, limit: int = 5, collection: str = "chunks")
+     Args:
+         query: Natural language search query.
+         limit: Number of results to return (1-20, default 5).
+-        collection: Qdrant collection name (default 'chunks').
++        collection: Named collection to search (default 'chunks').
+     """
+     if _store is None or _embedder is None:
+-        return "Qdrant is not available (retrieval disabled in settings)."
++        return "The knowledge base is not available (retrieval disabled in settings)."
+ 
+     from backend.tools.schemas import WeaviateSearchArgs
+     try:
+@@ -172,7 +188,7 @@ async def graph_search(entity: str, max_hops: int = 2) -> str:
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Tool: Qdrant ingest
++# Tool: ingest (Postgres/pgvector under the hood)
+ # ---------------------------------------------------------------------------
+ 
+ @mcp.tool()
+@@ -183,7 +199,11 @@ async def qdrant_ingest(
+     collection: str = "chunks",
+ ) -> str:
+     """
+-    Ingest a piece of text into the local Qdrant knowledge base.
++    Ingest a piece of text into the local knowledge base.
++
++    [MIGRATION] Now backed by pgvector inside PAEKA's own Postgres
++    instance rather than a separate Qdrant service -- tool name kept
++    as-is, see the _store comment above for why.
+ 
+     Embeds the content with bge-m3 and stores it as a searchable vector.
+     Use this when the user provides information they want PAEKA to remember.
+@@ -192,10 +212,10 @@ async def qdrant_ingest(
+         content: Text content to ingest.
+         title: Optional title or filename for the content.
+         source: Source label (default 'agent').
+-        collection: Target Qdrant collection (default 'chunks').
++        collection: Target collection (default 'chunks').
+     """
+     if _store is None or _embedder is None:
+-        return "Qdrant is not available."
++        return "The knowledge base is not available."
+ 
+     from backend.tools.schemas import WeaviateIngestArgs
+     try:
+@@ -213,48 +233,46 @@ async def qdrant_ingest(
+             metadata={"title": args.title, "source": args.source},
+             collection_name=args.collection,
+         )
+-        return f"Ingested successfully. Point ID: {point_id}"
++        return f"Ingested successfully. ID: {point_id}"
+     except Exception as exc:
+         logger.error("qdrant_ingest failed: %s", exc)
+         return f"Ingest error: {exc}"
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Tool: Qdrant snapshot (create / list)
++# Tool: snapshot (create / list) -- Postgres pg_dump under the hood
+ # ---------------------------------------------------------------------------
+ 
+ @mcp.tool()
+-async def qdrant_snapshot(action: str, collection: str = "chunks") -> str:
++async def qdrant_snapshot(action: str) -> str:
+     """
+-    Create or list Qdrant collection snapshots.
++    Create or list whole-database Postgres backups (pg_dump).
+ 
+-    Use 'create' before risky bulk ingestion. Use 'list' to see existing
+-    snapshots. Restore is not yet implemented through this tool -- use the
+-    Qdrant dashboard at http://localhost:6333/dashboard for manual recovery.
++    [MIGRATION] Tool name kept as-is (see the _store comment above), but
++    the implementation is now a whole-database pg_dump rather than a
++    per-collection Qdrant snapshot -- broader in scope (dumps chat
++    history, documents, the knowledge graph, and vectors together) since
++    everything now lives in one Postgres instance. Use 'create' before
++    risky bulk ingestion. Restore is manual: `psql <dsn> < snapshot.sql`.
+ 
+     Args:
+         action: 'create' or 'list'.
+-        collection: Collection name (default 'chunks').
+     """
+     if _store is None:
+-        return "Qdrant is not available."
++        return "The knowledge base is not available."
+     if action not in ("create", "list"):
+         return "Invalid action. Use 'create' or 'list'."
+ 
++    snapshot_dir = "database/backups"
+     try:
+-        client = _store._require_client()  # AsyncQdrantClient
+         if action == "create":
+-            result = await client.create_snapshot(collection_name=collection)
+-            name = getattr(result, "name", str(result))
+-            return f"Snapshot created: {name}"
++            path = await _store.create_snapshot(snapshot_dir)
++            return f"Snapshot created: {path}"
+         else:
+-            snapshots = await client.list_snapshots(collection_name=collection)
+-            if not snapshots:
+-                return f"No snapshots found for collection '{collection}'."
+-            return "\n".join(
+-                f"- {getattr(s, 'name', s)} ({getattr(s, 'creation_time', '?')})"
+-                for s in snapshots
+-            )
++            names = await _store.list_snapshots(snapshot_dir)
++            if not names:
++                return "No snapshots found."
++            return "\n".join(f"- {n}" for n in names)
+     except Exception as exc:
+         logger.error("qdrant_snapshot failed: %s", exc)
+         return f"Snapshot error: {exc}"
+diff --git a/backend/retrieval/__init__.py b/backend/retrieval/__init__.py
+index 6475230..2dd9ddc 100644
+--- a/backend/retrieval/__init__.py
++++ b/backend/retrieval/__init__.py
+@@ -1,26 +1,28 @@
+ # backend/retrieval/__init__.py
+-# QdrantStore is the active vector store. Do not add WeaviateStore back here
+-# -- weaviate-client is not in pyproject.toml and was uninstalled during
+-# the migration to Qdrant.
++# PgStore is the active vector store (pgvector inside the app's own
++# Postgres instance, see backend/shared/database.py). Do not add
++# WeaviateStore or QdrantStore back here -- both were retired during the
++# consolidation to a single Postgres instance, and neither package is in
++# pyproject.toml anymore.
+ #
+ # [FIX] These used to be eager imports at module level. Because Python always
+ # runs a package's __init__.py before any of its submodules, that meant
+ # ANYTHING importing just backend.retrieval.chunker (e.g.
+ # `from backend.retrieval.chunker import chunk_text`, which only needs pure-
+ # Python text-splitting logic) was forced to also import engine.py,
+-# embedder.py (torch), qdrant_store.py (qdrant-client), and reranker.py
++# embedder.py (torch), pg_store.py, and reranker.py
+ # (FlagEmbedding) -- none of which chunker.py needs or uses. Those are
+ # known to be multi-second-to-import libraries even before loading any
+ # actual model. This is almost certainly why tests/unit/test_chunker.py
+ # looked like it had "hung" -- it never got the chance to run a single
+ # trivial assertion before the import chain finished pulling in the
+-# entire heavy ML/vector-store stack.
++# entire heavy ML stack.
+ #
+ # PEP 562 module-level __getattr__ makes these lazy: `from backend.retrieval
+ # import RetrievalEngine` (or any other name below) still works exactly as
+ # before, resolved on first access -- but `from backend.retrieval.chunker
+ # import chunk_text` no longer pays for any of it, since nothing in this
+-# file touches engine/embedder/qdrant_store/reranker unless one of their
++# file touches engine/embedder/pg_store/reranker unless one of their
+ # names is actually requested through this package's namespace.
+ from typing import TYPE_CHECKING
+ 
+@@ -28,7 +30,7 @@ if TYPE_CHECKING:
+     from backend.retrieval.engine import RetrievalEngine
+     from backend.retrieval.embedder import Embedder, get_embedder
+     from backend.retrieval.reranker import Reranker, get_reranker, RankedResult
+-    from backend.retrieval.qdrant_store import QdrantStore, SearchHit
++    from backend.retrieval.pg_store import PgStore, SearchHit
+     from backend.retrieval.chunker import TextChunk, chunk_text
+ 
+ __all__ = [
+@@ -38,7 +40,7 @@ __all__ = [
+     "Reranker",
+     "get_reranker",
+     "RankedResult",
+-    "QdrantStore",
++    "PgStore",
+     "SearchHit",
+     "TextChunk",
+     "chunk_text",
+@@ -51,8 +53,8 @@ _LAZY = {
+     "Reranker":        ("backend.retrieval.reranker", "Reranker"),
+     "get_reranker":    ("backend.retrieval.reranker", "get_reranker"),
+     "RankedResult":    ("backend.retrieval.reranker", "RankedResult"),
+-    "QdrantStore":     ("backend.retrieval.qdrant_store", "QdrantStore"),
+-    "SearchHit":       ("backend.retrieval.qdrant_store", "SearchHit"),
++    "PgStore":         ("backend.retrieval.pg_store", "PgStore"),
++    "SearchHit":       ("backend.retrieval.pg_store", "SearchHit"),
+     "TextChunk":       ("backend.retrieval.chunker", "TextChunk"),
+     "chunk_text":      ("backend.retrieval.chunker", "chunk_text"),
+ }
+diff --git a/backend/retrieval/engine.py b/backend/retrieval/engine.py
+index 579a4d2..cfc6f0c 100644
+--- a/backend/retrieval/engine.py
++++ b/backend/retrieval/engine.py
+@@ -3,10 +3,8 @@ backend/retrieval/engine.py
+ ============================
+ Retrieval pipeline: embed -> hybrid_search -> rerank -> format_context.
+ 
+-store is typed as QdrantStore. weaviate_store.py no longer exists as an
+-importable module (weaviate-client was removed from pyproject.toml during
+-the migration), so this import is load-bearing -- this exact line is what
+-was crashing on startup.
++[MIGRATION] store is now PgStore (pgvector + native tsvector hybrid
++search inside the app's own Postgres instance), replacing QdrantStore.
+ """
+ 
+ from __future__ import annotations
+@@ -16,7 +14,7 @@ import logging
+ 
+ from backend.retrieval.embedder import Embedder
+ from backend.retrieval.reranker import Reranker, RankedResult
+-from backend.retrieval.qdrant_store import QdrantStore, SearchHit
++from backend.retrieval.pg_store import PgStore, SearchHit
+ from backend.shared.config import RetrievalSettings
+ 
+ logger = logging.getLogger(__name__)
+@@ -25,7 +23,7 @@ logger = logging.getLogger(__name__)
+ class RetrievalEngine:
+     def __init__(
+         self,
+-        store: QdrantStore,
++        store: PgStore,
+         embedder: Embedder,
+         reranker: Reranker,
+         settings: RetrievalSettings,
+@@ -42,8 +40,9 @@ class RetrievalEngine:
+     ) -> list[RankedResult]:
+         """
+         Full embed -> search -> rerank pipeline. Fully async:
+-        encode_one runs in a thread pool, hybrid_search is awaited on
+-        QdrantStore's native AsyncQdrantClient, reranker runs in a thread pool.
++        encode_one runs in a thread pool, hybrid_search is awaited against
++        PgStore (pgvector cosine + tsvector rank, fused with RRF), reranker
++        runs in a thread pool.
+         """
+         if not query.strip():
+             return []
+@@ -57,7 +56,7 @@ class RetrievalEngine:
+             top_k=self._settings.top_k,
+             alpha=alpha,
+         )
+-        logger.debug("Qdrant search returned %d candidates.", len(hits))
++        logger.debug("Hybrid search returned %d candidates.", len(hits))
+ 
+         if not hits:
+             return []
+diff --git a/backend/retrieval/qdrant_store.py b/backend/retrieval/qdrant_store.py
+deleted file mode 100644
+index f588887..0000000
+--- a/backend/retrieval/qdrant_store.py
++++ /dev/null
+@@ -1,346 +0,0 @@
+-"""
+-backend/retrieval/qdrant_store.py
+-===================================
+-Qdrant vector store replacing Weaviate.
+-
+-Why Qdrant instead of Weaviate:
+-  - Single binary (qdrant.exe) with no RAFT cluster config
+-  - Native async Python client (AsyncQdrantClient) - no asyncio.to_thread needed
+-  - No Docker required for local development
+-  - Zero startup RAFT issues
+-  - Simple healthcheck: GET /healthz returns 200 immediately when ready
+-
+-Download qdrant.exe from:
+-  https://github.com/qdrant/qdrant/releases
+-  Look for: qdrant-x86_64-pc-windows-msvc.zip
+-
+-Place at: bin/qdrant.exe
+-Config at: config/qdrant.yaml (sets data dir and ports)
+-
+-API reference: https://qdrant.tech/documentation/
+-Python client: https://github.com/qdrant/qdrant-client
+-
+-SearchHit maintains the same field names as the old WeaviateStore to avoid
+-cascading changes in RetrievalEngine, IngestionPipeline, and agent nodes.
+-The field weaviate_id holds the Qdrant point UUID string.
+-"""
+-
+-from __future__ import annotations
+-
+-import logging
+-import uuid as _uuid
+-from dataclasses import dataclass, field
+-
+-from qdrant_client import AsyncQdrantClient
+-from qdrant_client.models import (
+-    Distance,
+-    FieldCondition,
+-    Filter,
+-    MatchValue,
+-    PointStruct,
+-    VectorParams,
+-)
+-
+-logger = logging.getLogger(__name__)
+-
+-_COLLECTION = "chunks"
+-
+-
+-@dataclass
+-class SearchHit:
+-    """Search result from Qdrant. Field names kept compatible with old WeaviateStore."""
+-    weaviate_id: str      # holds Qdrant point UUID string
+-    content: str
+-    document_id: str
+-    filename: str
+-    heading: str
+-    page: int
+-    chunk_index: int
+-    score: float
+-    metadata: dict = field(default_factory=dict)
+-
+-
+-class QdrantStore:
+-    """
+-    Async Qdrant vector store.
+-
+-    All operations use the native AsyncQdrantClient - no blocking calls
+-    and no asyncio.to_thread() wrappers needed.
+-    """
+-
+-    def __init__(self, url: str = "http://localhost:6333", vector_dim: int = 1024) -> None:
+-        self._url        = url
+-        self._vector_dim = vector_dim
+-        self._client: AsyncQdrantClient | None = None
+-
+-    async def connect(self) -> None:
+-        """
+-        Open connection and create the chunks collection if it does not exist.
+-
+-        [FIX] check_compatibility=False added below. qdrant-client's own
+-        AsyncQdrantClient tries to fetch the server version on first use to
+-        verify client/server compatibility; when that check itself fails
+-        (independent of whether the main connection succeeds), it raises a
+-        UserWarning -- "Failed to obtain server version... Set
+-        check_compatibility=False to skip version check." That's a
+-        recommendation straight from the SDK's own warning message for a
+-        check we don't need: this is a single local binary we control and
+-        know the version of, not a fleet of servers at unknown versions.
+-
+-        If you see "Retrieval init failed: All connection attempts failed"
+-        in the startup log, that is a separate, more fundamental issue --
+-        it means Qdrant isn't reachable at self._url at all, almost always
+-        because bin\\qdrant.exe isn't running yet. Confirm with:
+-            curl http://localhost:6333/healthz
+-        in a separate terminal before starting PAEKA. check_compatibility
+-        has no effect on that failure mode; it only silences the separate
+-        version-check warning that can fire on its own schedule.
+-        """
+-        # [FIX] Use a local variable for the calls below, not self._client
+-        # directly. pyright doesn't carry narrowing forward across
+-        # statements for instance attributes the way it does for local
+-        # variables (a deliberate, standard type-checker conservatism --
+-        # nothing here is actually unsafe at runtime since this is
+-        # sequential code, but pyright can't prove that statically for
+-        # `self._client`). This is the same reason _require_client()
+-        # exists and is used at every other call site in this file below;
+-        # connect() just hadn't been brought in line with that pattern.
+-        client = AsyncQdrantClient(url=self._url, check_compatibility=False)
+-        self._client = client
+-
+-        exists = await client.collection_exists(_COLLECTION)
+-        if not exists:
+-            logger.info("Creating Qdrant collection '%s' (dim=%d)", _COLLECTION, self._vector_dim)
+-            await client.create_collection(
+-                collection_name=_COLLECTION,
+-                vectors_config=VectorParams(
+-                    size=self._vector_dim,
+-                    distance=Distance.COSINE,
+-                ),
+-            )
+-            # Index key payload fields for fast filter-based deletes
+-            await client.create_payload_index(
+-                collection_name=_COLLECTION,
+-                field_name="document_id",
+-                field_schema="keyword",
+-            )
+-        else:
+-            logger.info("Qdrant collection '%s' exists.", _COLLECTION)
+-
+-        logger.info("Qdrant connected at %s", self._url)
+-
+-    async def close(self) -> None:
+-        if self._client:
+-            await self._client.close()
+-            self._client = None
+-
+-    def _require_client(self) -> AsyncQdrantClient:
+-        if self._client is None:
+-            raise RuntimeError(
+-                "QdrantStore.connect() was not called. "
+-                "Await store.connect() during the FastAPI lifespan."
+-            )
+-        return self._client
+-
+-    # ------------------------------------------------------------------
+-    # Write operations
+-    # ------------------------------------------------------------------
+-
+-    async def upsert_chunks(
+-        self,
+-        chunks: list[dict],
+-        vectors: list[list[float]],
+-    ) -> list[str]:
+-        """
+-        Batch-upsert document chunks with their pre-computed embedding vectors.
+-
+-        Parameters
+-        ----------
+-        chunks:
+-            List of property dicts. Required keys: content, document_id,
+-            filename, heading, page, chunk_index.
+-        vectors:
+-            Corresponding embedding vectors (must match len(chunks)).
+-
+-        Returns
+-        -------
+-        list[str]
+-            UUID strings of the upserted points.
+-        """
+-        if len(chunks) != len(vectors):
+-            raise ValueError("chunks and vectors must be the same length")
+-
+-        client = self._require_client()
+-        point_ids: list[str] = []
+-        points: list[PointStruct] = []
+-
+-        for props, vec in zip(chunks, vectors, strict=True):
+-            pid = str(_uuid.uuid4())
+-            points.append(PointStruct(id=pid, vector=vec, payload=props))
+-            point_ids.append(pid)
+-
+-        await client.upsert(collection_name=_COLLECTION, points=points)
+-        logger.debug("Upserted %d chunks into Qdrant", len(points))
+-        return point_ids
+-
+-    async def insert(
+-        self,
+-        content: str,
+-        vector: list[float],
+-        metadata: dict | None = None,
+-        collection_name: str = _COLLECTION,
+-    ) -> str:
+-        """
+-        Insert a single object into any named collection.
+-
+-        Used by the MCP weaviate_ingest tool and ConversationMemory archival.
+-        Creates the collection with the configured vector dim if it does not exist.
+-        """
+-        client = self._require_client()
+-
+-        if collection_name != _COLLECTION:
+-            exists = await client.collection_exists(collection_name)
+-            if not exists:
+-                await client.create_collection(
+-                    collection_name=collection_name,
+-                    vectors_config=VectorParams(
+-                        size=len(vector), distance=Distance.COSINE
+-                    ),
+-                )
+-
+-        pid    = str(_uuid.uuid4())
+-        payload = {"content": content, **(metadata or {})}
+-        await client.upsert(
+-            collection_name=collection_name,
+-            points=[PointStruct(id=pid, vector=vector, payload=payload)],
+-        )
+-        return pid
+-
+-    async def delete_document_chunks(self, document_id: str) -> int:
+-        """Delete all chunks belonging to a document, matched by document_id payload."""
+-        client = self._require_client()
+-        result = await client.delete(
+-            collection_name=_COLLECTION,
+-            points_selector=Filter(
+-                must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]
+-            ),
+-        )
+-        # Qdrant returns an UpdateResult; deleted count isn't directly available
+-        # but the operation is idempotent. Log for visibility.
+-        logger.info("Deleted chunks for document_id=%s (status=%s)", document_id, result.status)
+-        return 0   # count not returned by Qdrant delete API
+-
+-    # ------------------------------------------------------------------
+-    # Read operations
+-    # ------------------------------------------------------------------
+-
+-    async def search(
+-        self,
+-        vector: list[float],
+-        limit: int = 5,
+-        collection_name: str = _COLLECTION,
+-        where_filter: dict | None = None,
+-    ) -> list[SearchHit]:
+-        """
+-        Vector similarity search over any named collection.
+-
+-        Used by MCP weaviate_search tool and ConversationMemory.search().
+-
+-        Parameters
+-        ----------
+-        vector:
+-            Query embedding vector.
+-        limit:
+-            Maximum results.
+-        collection_name:
+-            Target collection.
+-        where_filter:
+-            Optional filter dict with keys: path (list[str]), operator, valueText.
+-            Example: {"path": ["session_id"], "operator": "Equal", "valueText": "abc"}
+-        """
+-        client = self._require_client()
+-
+-        qdrant_filter = None
+-        if where_filter:
+-            prop = (where_filter.get("path") or [""])[0]
+-            val  = where_filter.get("valueText") or where_filter.get("valueString", "")
+-            if prop and val:
+-                qdrant_filter = Filter(
+-                    must=[FieldCondition(key=prop, match=MatchValue(value=val))]
+-                )
+-
+-        response = await client.query_points(
+-            collection_name=collection_name,
+-            query=vector,
+-            limit=limit,
+-            with_payload=True,
+-            query_filter=qdrant_filter,
+-        )
+-
+-        hits: list[SearchHit] = []
+-        for point in response.points:
+-            p = point.payload or {}
+-            hits.append(SearchHit(
+-                weaviate_id=str(point.id),
+-                content=p.get("content", ""),
+-                document_id=p.get("document_id", ""),
+-                filename=p.get("filename", ""),
+-                heading=p.get("heading", ""),
+-                page=int(p.get("page", 0)),
+-                chunk_index=int(p.get("chunk_index", 0)),
+-                score=float(point.score),
+-                metadata={k: v for k, v in p.items() if k != "content"},
+-            ))
+-        return hits
+-
+-    async def hybrid_search(
+-        self,
+-        query_text: str,
+-        query_vector: list[float],
+-        top_k: int = 20,
+-        alpha: float = 0.75,
+-    ) -> list[SearchHit]:
+-        """
+-        Hybrid search. Currently uses dense vector search only.
+-
+-        Qdrant supports sparse vectors for BM25-style hybrid search via
+-        fastembed integration. Dense-only is used here because:
+-          - bge-m3 is already an excellent semantic retrieval model
+-          - Avoids the fastembed dependency for the initial daily-driver setup
+-          - alpha parameter reserved for when sparse vectors are added
+-
+-        To enable true hybrid search later:
+-          1. Add sparse vector config to the collection
+-          2. Encode query_text with a sparse encoder (e.g. BM25 via fastembed)
+-          3. Use client.query_points() with prefetch + FusionQuery (RRF) to
+-             combine dense and sparse named vectors server-side
+-        """
+-        return await self.search(vector=query_vector, limit=top_k)
+-
+-    async def ensure_collection(
+-        self,
+-        name: str,
+-        description: str = "",
+-        properties: list[dict] | None = None,
+-    ) -> None:
+-        """
+-        Idempotent collection creation. Used by ConversationMemory bootstrap.
+-
+-        Qdrant does not use typed property schemas like Weaviate.
+-        Payload fields are schemaless - any key/value pairs can be stored.
+-        The description parameter is accepted but not stored (Qdrant has no
+-        built-in collection descriptions; add to your own metadata if needed).
+-        """
+-        client = self._require_client()
+-        if await client.collection_exists(name):
+-            logger.debug("Qdrant collection '%s' already exists.", name)
+-            return
+-
+-        # Determine vector size from the default collection's config
+-        # or fall back to the configured dim
+-        vec_size = self._vector_dim
+-        await client.create_collection(
+-            collection_name=name,
+-            vectors_config=VectorParams(size=vec_size, distance=Distance.COSINE),
+-        )
+-        logger.info("Created Qdrant collection '%s'.", name)
+diff --git a/backend/retrieval/weaviate_store.py b/backend/retrieval/weaviate_store.py
+deleted file mode 100644
+index e898a3f..0000000
+--- a/backend/retrieval/weaviate_store.py
++++ /dev/null
+@@ -1,360 +0,0 @@
+-"""
+-backend/retrieval/weaviate_store.py
+-====================================
+-Weaviate v4 client wrapper.
+-
+-Changes applied in this review pass:
+-  [FIX-ASSERT]  _col property used assert — removed in -O mode. Now raises RuntimeError.
+-  [FIX-ASYNC]   hybrid_search(), upsert_chunks(), delete_document_chunks() were
+-                synchronous. All Weaviate SDK calls moved to asyncio.to_thread() so
+-                they never block the event loop.
+-  [ADD-SEARCH]  search(vector, limit, collection_name) — generic vector search used
+-                by MCP server and ConversationMemory.
+-  [ADD-INSERT]  insert(content, vector, metadata, collection_name) — single-object
+-                write used by MCP weaviate_ingest tool and ConversationMemory.
+-  [ADD-ENSURE]  ensure_collection(name, description, properties) — idempotent
+-                collection creation used by ConversationMemory bootstrap.
+-"""
+-
+-from __future__ import annotations
+-
+-import asyncio
+-import logging
+-import uuid as _uuid
+-from dataclasses import dataclass, field
+-from urllib.parse import urlparse
+-
+-import weaviate
+-import weaviate.classes as wvc
+-from weaviate.classes.config import Configure, DataType, Property
+-from weaviate.classes.query import HybridFusion, MetadataQuery
+-
+-logger = logging.getLogger(__name__)
+-
+-_COLLECTION = "Chunk"
+-
+-# Map generic string type names → Weaviate DataType for ensure_collection()
+-_DTYPE_MAP: dict[str, DataType] = {
+-    "text":    DataType.TEXT,
+-    "int":     DataType.INT,
+-    "boolean": DataType.BOOL,
+-    "number":  DataType.NUMBER,
+-    "date":    DataType.DATE,
+-}
+-
+-
+-@dataclass
+-class SearchHit:
+-    weaviate_id: str
+-    content: str
+-    document_id: str
+-    filename: str
+-    heading: str
+-    page: int
+-    chunk_index: int
+-    score: float
+-    metadata: dict = field(default_factory=dict)
+-
+-
+-class WeaviateStore:
+-    """Manages the Weaviate connection and document chunk collection."""
+-
+-    def __init__(self, url: str = "http://localhost:8090", vector_dim: int = 1024) -> None:
+-        self._url        = url
+-        self._vector_dim = vector_dim
+-        self._client: weaviate.WeaviateClient | None = None
+-
+-        parsed      = urlparse(url)
+-        self._host  = parsed.hostname or "localhost"
+-        self._port  = parsed.port or 8090
+-
+-    # ------------------------------------------------------------------
+-    # Lifecycle
+-    # ------------------------------------------------------------------
+-
+-    async def connect(self) -> None:
+-        """Open connection and ensure schema exists."""
+-        def _connect_sync() -> weaviate.WeaviateClient:
+-            return weaviate.connect_to_local(host=self._host, port=self._port)
+-
+-        self._client = await asyncio.to_thread(_connect_sync)
+-        await self._ensure_collection_internal()
+-        logger.info("Weaviate connected at %s", self._url)
+-
+-    async def close(self) -> None:
+-        if self._client:
+-            await asyncio.to_thread(self._client.close)
+-            self._client = None
+-
+-    @property
+-    def _col(self):
+-        # [FIX-ASSERT] assert is stripped by python -O; raise explicitly instead.
+-        if self._client is None:
+-            raise RuntimeError(
+-                "WeaviateStore.connect() was not called before use. "
+-                "Call await store.connect() in the FastAPI lifespan."
+-            )
+-        return self._client.collections.get(_COLLECTION)
+-
+-    # ------------------------------------------------------------------
+-    # Schema — internal default collection
+-    # ------------------------------------------------------------------
+-
+-    async def _ensure_collection_internal(self) -> None:
+-        """Create the default Chunk collection if it doesn't exist."""
+-        def _sync() -> None:
+-            assert self._client is not None
+-            if self._client.collections.exists(_COLLECTION):
+-                return
+-            logger.info("Creating Weaviate collection '%s'...", _COLLECTION)
+-            self._client.collections.create(
+-                name=_COLLECTION,
+-                description="Text chunks from ingested documents",
+-                vectorizer_config=Configure.Vectorizer.none(),
+-                properties=[
+-                    Property(name="document_id",  data_type=DataType.TEXT),
+-                    Property(name="filename",      data_type=DataType.TEXT),
+-                    Property(name="heading",       data_type=DataType.TEXT),
+-                    Property(name="page",          data_type=DataType.INT),
+-                    Property(name="chunk_index",   data_type=DataType.INT),
+-                    Property(name="content",       data_type=DataType.TEXT),
+-                ],
+-            )
+-            logger.info("Collection '%s' created.", _COLLECTION)
+-
+-        await asyncio.to_thread(_sync)
+-
+-    # [ADD-ENSURE]
+-    async def ensure_collection(
+-        self,
+-        name: str,
+-        description: str = "",
+-        properties: list[dict] | None = None,
+-    ) -> None:
+-        """
+-        Idempotent: create a named collection if it does not already exist.
+-
+-        Parameters
+-        ----------
+-        name:
+-            Collection name (e.g. "ConversationMemory").
+-        description:
+-            Human-readable description stored in the schema.
+-        properties:
+-            List of property dicts: {"name": str, "dataType": list[str]}.
+-            dataType values: "text", "int", "boolean", "number", "date".
+-        """
+-        def _sync() -> None:
+-            assert self._client is not None
+-            if self._client.collections.exists(name):
+-                logger.debug("Weaviate collection '%s' already exists.", name)
+-                return
+-            wv_props = []
+-            for p in (properties or []):
+-                raw_type = p.get("dataType", ["text"])
+-                type_str = raw_type[0] if isinstance(raw_type, list) else raw_type
+-                dtype    = _DTYPE_MAP.get(str(type_str).lower(), DataType.TEXT)
+-                wv_props.append(Property(name=p["name"], data_type=dtype))
+-            self._client.collections.create(
+-                name=name,
+-                description=description,
+-                vectorizer_config=Configure.Vectorizer.none(),
+-                properties=wv_props,
+-            )
+-            logger.info("Created Weaviate collection '%s'.", name)
+-
+-        await asyncio.to_thread(_sync)
+-
+-    # ------------------------------------------------------------------
+-    # Write — document chunks
+-    # ------------------------------------------------------------------
+-
+-    async def upsert_chunks(
+-        self,
+-        chunks: list[dict],
+-        vectors: list[list[float]],
+-    ) -> list[str]:
+-        """
+-        Batch-upsert chunks with their pre-computed vectors.
+-        [FIX-ASYNC] Moved off event loop via asyncio.to_thread().
+-        """
+-        assert len(chunks) == len(vectors), "chunks and vectors must be same length"
+-
+-        def _sync() -> list[str]:
+-            col = self._col
+-            ids: list[str] = []
+-            with col.batch.dynamic() as batch:
+-                for props, vec in zip(chunks, vectors):
+-                    wid = str(_uuid.uuid4())
+-                    batch.add_object(properties=props, vector=vec, uuid=wid)
+-                    ids.append(wid)
+-            return ids
+-
+-        return await asyncio.to_thread(_sync)
+-
+-    async def delete_document_chunks(self, document_id: str) -> int:
+-        """
+-        Delete all chunks belonging to a document.
+-        [FIX-ASYNC] Moved off event loop.
+-        """
+-        def _sync() -> int:
+-            col = self._col
+-            result = col.data.delete_many(
+-                where=wvc.query.Filter.by_property("document_id").equal(document_id)
+-            )
+-            deleted = result.successful if result else 0
+-            logger.info("Deleted %d chunks for document %s", deleted, document_id)
+-            return deleted
+-
+-        return await asyncio.to_thread(_sync)
+-
+-    # [ADD-INSERT]
+-    async def insert(
+-        self,
+-        content: str,
+-        vector: list[float],
+-        metadata: dict | None = None,
+-        collection_name: str = _COLLECTION,
+-    ) -> str:
+-        """
+-        Insert a single object into any named collection.
+-
+-        Used by the MCP weaviate_ingest tool and ConversationMemory archival.
+-
+-        Parameters
+-        ----------
+-        content:
+-            The primary text payload stored in the "content" property.
+-        vector:
+-            Pre-computed embedding vector.
+-        metadata:
+-            Additional properties merged alongside "content".
+-        collection_name:
+-            Target collection (default: "Chunk").
+-
+-        Returns
+-        -------
+-        str
+-            UUID of the created object.
+-        """
+-        def _sync() -> str:
+-            assert self._client is not None
+-            col  = self._client.collections.get(collection_name)
+-            wid  = str(_uuid.uuid4())
+-            props = {"content": content, **(metadata or {})}
+-            col.data.insert(properties=props, vector=vector, uuid=wid)
+-            return wid
+-
+-        return await asyncio.to_thread(_sync)
+-
+-    # ------------------------------------------------------------------
+-    # Read — hybrid search (default Chunk collection)
+-    # ------------------------------------------------------------------
+-
+-    async def hybrid_search(
+-        self,
+-        query_text: str,
+-        query_vector: list[float],
+-        top_k: int = 20,
+-        alpha: float = 0.75,
+-    ) -> list[SearchHit]:
+-        """
+-        Hybrid dense+BM25 search over the Chunk collection.
+-        [FIX-ASYNC] Moved off event loop.
+-        """
+-        def _sync() -> list[SearchHit]:
+-            col      = self._col
+-            response = col.query.hybrid(
+-                query=query_text,
+-                vector=query_vector,
+-                alpha=alpha,
+-                limit=top_k,
+-                fusion_type=HybridFusion.RELATIVE_SCORE,
+-                return_metadata=MetadataQuery(score=True),
+-            )
+-            hits: list[SearchHit] = []
+-            for obj in response.objects:
+-                p = obj.properties
+-                hits.append(SearchHit(
+-                    weaviate_id=str(obj.uuid),
+-                    content=p.get("content", ""),
+-                    document_id=p.get("document_id", ""),
+-                    filename=p.get("filename", ""),
+-                    heading=p.get("heading", ""),
+-                    page=int(p.get("page", 0)),
+-                    chunk_index=int(p.get("chunk_index", 0)),
+-                    score=obj.metadata.score if obj.metadata else 0.0,
+-                ))
+-            return hits
+-
+-        return await asyncio.to_thread(_sync)
+-
+-    # [ADD-SEARCH]
+-    async def search(
+-        self,
+-        vector: list[float],
+-        limit: int = 5,
+-        collection_name: str = _COLLECTION,
+-        where_filter: dict | None = None,
+-    ) -> list[SearchHit]:
+-        """
+-        Generic vector-only (near_vector) search over any named collection.
+-
+-        Used by MCP weaviate_search tool, ConversationMemory.search(), and any
+-        code that needs to query a collection other than "Chunk".
+-
+-        Parameters
+-        ----------
+-        vector:
+-            Query embedding vector.
+-        limit:
+-            Maximum results to return.
+-        collection_name:
+-            Collection to search (default: "Chunk").
+-        where_filter:
+-            Optional Weaviate-format where filter dict (passed as-is to
+-            Filter.by_property(). For internal use; callers should use the
+-            structured filter helpers when possible.
+-
+-        Returns
+-        -------
+-        list[SearchHit]
+-            Results ordered by vector similarity descending. Fields not present
+-            in the target collection are returned as empty string / 0.
+-        """
+-        def _sync() -> list[SearchHit]:
+-            assert self._client is not None
+-            col = self._client.collections.get(collection_name)
+-
+-            kwargs: dict = dict(
+-                near_vector=vector,
+-                limit=limit,
+-                return_metadata=MetadataQuery(distance=True),
+-            )
+-            if where_filter:
+-                prop   = where_filter.get("path", [""])[0] or ""
+-                op     = where_filter.get("operator", "Equal")
+-                val    = where_filter.get("valueText") or where_filter.get("valueString", "")
+-                if prop and val:
+-                    kwargs["filters"] = wvc.query.Filter.by_property(prop).equal(val)
+-
+-            response = col.query.near_vector(**kwargs)
+-            hits: list[SearchHit] = []
+-            for obj in response.objects:
+-                p = obj.properties
+-                dist  = obj.metadata.distance if obj.metadata else 1.0
+-                score = max(0.0, 1.0 - (dist or 0.0))
+-                hits.append(SearchHit(
+-                    weaviate_id=str(obj.uuid),
+-                    content=p.get("content", ""),
+-                    document_id=p.get("document_id", ""),
+-                    filename=p.get("filename", ""),
+-                    heading=p.get("heading", ""),
+-                    page=int(p.get("page", 0)),
+-                    chunk_index=int(p.get("chunk_index", 0)),
+-                    score=score,
+-                    metadata={k: v for k, v in p.items() if k != "content"},
+-                ))
+-            return hits
+-
+-        return await asyncio.to_thread(_sync)
+diff --git a/backend/shared/config.py b/backend/shared/config.py
+index 2ecee4c..bcc5a48 100644
+--- a/backend/shared/config.py
++++ b/backend/shared/config.py
+@@ -3,8 +3,9 @@ backend/shared/config.py
+ ========================
+ Application configuration.
+ 
+-Change: RetrievalSettings gains qdrant_url field.
+-        weaviate_url kept for backward compat but no longer used by app.py.
++Change: Consolidated database (Postgres via pgembed) replaces the old
++        SQLite + Qdrant + Weaviate trio -- see DatabaseSettings and
++        RetrievalSettings below.
+ """
+ 
+ from __future__ import annotations
+@@ -71,7 +72,24 @@ class ModelSettings(BaseModel):
+ 
+ 
+ class DatabaseSettings(BaseModel):
+-    sqlite_path: str = "database/sqlite/paeka.db"
++    """
++    [MIGRATION] Single consolidated Postgres instance (via pgembed) replaces
++    the old trio of SQLite (chat/docs/kg) + Qdrant (vectors) + the dead
++    weaviate_store.py. pg_data_dir is the pgembed-managed PGDATA directory
++    -- it's created and initdb'd automatically on first connect if it
++    doesn't exist yet (see backend/shared/database.py). No server install,
++    no separate process to start.
++
++    embed_dim must match the embedder's output dimension (bge-m3 = 1024,
++    see RetrievalSettings.embed_model) -- it's needed up front because
++    pgvector column types are fixed-width. Database.ensure_vector_schema()
++    is called once at startup with the embedder's actual .dim, so this
++    field only matters if you change embedding models later and need the
++    column recreated to match.
++    """
++    pg_data_dir: str = "database/pg"
++    pg_database: str = "paeka"
++    embed_dim: int = 1024
+ 
+ 
+ class MemorySettings(BaseModel):
+@@ -84,11 +102,9 @@ class MemorySettings(BaseModel):
+ class RetrievalSettings(BaseModel):
+     enabled: bool = False
+ 
+-    # Qdrant (primary vector store)
+-    qdrant_url: str = "http://localhost:6333"
+-
+-    # Weaviate kept for backward compat - not used by current app.py
+-    weaviate_url: str = "http://localhost:8090"
++    # [MIGRATION] qdrant_url / weaviate_url removed -- vectors now live in
++    # the app's own Postgres instance (backend/retrieval/pg_store.py),
++    # there's no separate vector service URL to configure.
+ 
+     embed_model: str = "BAAI/bge-m3"
+     embed_device: str = "cpu"
+diff --git a/backend/shared/database.py b/backend/shared/database.py
+index 0d4a1e6..269d6fb 100644
+--- a/backend/shared/database.py
++++ b/backend/shared/database.py
+@@ -1,32 +1,84 @@
+ """
+ backend/shared/database.py
+ ==========================
+-Async SQLite wrapper. Schema covers all phases idempotently.
++Async Postgres gateway, backed by a local pgembed-managed instance.
+ 
+-Phase 1: conversations, messages
+-Phase 2: documents, chunks
+-Phase 3: memory
+-Phase 4: document_versions (versioning layer)
+-Phase 5: kg_nodes, kg_edges (knowledge graph)
++[MIGRATION] Replaces the old aiosqlite wrapper. This is the single
++consolidated data store for the whole app: relational tables (unchanged
++from the SQLite schema below), vector columns via pgvector (replacing
++Qdrant), and native tsvector/GIN full-text search (replacing the FTS5
++idea -- see the `content_tsv` generated columns on `chunks` and
++`messages`; the latter is what gives the agent full-text recall over
++chat history, i.e. its long-term memory search).
++
++Why pgembed over PGlite: PGlite is a WASM build of Postgres designed for
++JS/browser/Node/Bun/Deno -- there is no mature native Python client for
++it (ElectricSQL's own tracking issue for one, #226, is still open).
++pgembed is a real `postgres` binary, pip-installed, started and stopped
++by this process via pgembed.get_server(data_dir) -- no admin rights, no
++separate service, ships cp314 wheels matching this project's Python
++target.
++
++Public interface (execute/fetchall/fetchone/connect/close/__aenter__/
++__aexit__) is kept identical to the old aiosqlite-backed Database class
++on purpose: every consumer (backend/knowledge/*, backend/memory/*,
++backend/ingestion/*, backend/api/routes/*) writes SQL using SQLite-style
++`?` positional placeholders, and none of that needed to change -- see
++_to_pg_placeholders() below. The one dialect difference that *did* leak
++into consumer code was `datetime('now')` (SQLite) vs `now()` (Postgres);
++those two call sites (backend/knowledge/refinement.py,
++backend/ingestion/pipeline.py) were fixed directly rather than papered
++over here, since silently rewriting arbitrary SQL strings for every
++possible dialect difference is not something to build a habit of.
++
++Concurrency: aiosqlite.Connection serializes concurrent callers
++internally via its own background-thread request queue. psycopg's
++AsyncConnection does not do this -- a bare single connection would
++corrupt interleaved queries under FastAPI's concurrent request handling.
++Using AsyncConnectionPool instead, sized small since this is a personal,
++single-user local instance, not a multi-tenant service.
+ """
+ 
+ from __future__ import annotations
+ 
+ import logging
++import re
+ from pathlib import Path
++from typing import Any
+ 
+-import aiosqlite
++import psycopg
++from psycopg.rows import dict_row
++from psycopg_pool import AsyncConnectionPool
+ 
+ logger = logging.getLogger(__name__)
+ 
++_QUESTION_MARK = re.compile(r"\?")
++
++
++def _to_pg_placeholders(sql: str) -> str:
++    """
++    Translate SQLite-style positional `?` placeholders to psycopg's `%s`.
++
++    Safe as a blind substitution here specifically because every SQL
++    string in this codebase uses `?` only as a bind-parameter marker --
++    confirmed by grepping for literal `?` characters inside SQL string
++    literals (LIKE patterns, comments, etc.) across every file that calls
++    Database.execute/fetchall/fetchone before relying on this. If a
++    future query needs a literal `?` (e.g. a LIKE wildcard -- Postgres
++    doesn't use `?` for that anyway, unlike some other dialects), this
++    function will break it; there were none at migration time.
++    """
++    return _QUESTION_MARK.sub("%s", sql)
++
++
++# ── Base schema (Phases 1-4; identical semantics to the old SQLite DDL) ────
+ _DDL: list[str] = [
+-    # ── Phase 1 ──────────────────────────────────────────────────────────
+     """
+     CREATE TABLE IF NOT EXISTS conversations (
+         id         TEXT PRIMARY KEY,
+         title      TEXT NOT NULL DEFAULT 'New Conversation',
+-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
++        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+     )
+     """,
+     """
+@@ -35,11 +87,15 @@ _DDL: list[str] = [
+         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+         role            TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+         content         TEXT NOT NULL,
+-        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
++        -- "Hermes"-style long-term recall: full-text search over every
++        -- message ever sent, across every conversation. `english` is cast
++        -- as a literal so Postgres accepts it in a generated column
++        -- (regconfig resolved at parse time, not from search_path).
++        content_tsv     tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
+     )
+     """,
+ 
+-    # ── Phase 2 ──────────────────────────────────────────────────────────
+     """
+     CREATE TABLE IF NOT EXISTS documents (
+         id          TEXT PRIMARY KEY,
+@@ -52,25 +108,33 @@ _DDL: list[str] = [
+         parser_used TEXT,
+         version     INTEGER NOT NULL DEFAULT 1,
+         content_hash TEXT,
+-        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+-        updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
++        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+     )
+     """,
+     """
+     CREATE TABLE IF NOT EXISTS chunks (
+         id          TEXT PRIMARY KEY,
+         document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+-        weaviate_id TEXT,
++        weaviate_id TEXT,  -- column name kept as-is; renaming risks cascading
++                           -- changes across IngestionPipeline/RetrievalEngine
++                           -- for no behavioral benefit. Now holds this row's
++                           -- own `id` (see pg_store.py) rather than a
++                           -- separate store's UUID.
+         chunk_index INTEGER NOT NULL,
+         content     TEXT NOT NULL,
+         heading     TEXT,
+         page        INTEGER,
+         element_type TEXT NOT NULL DEFAULT 'text',
+-        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
++        content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
++        -- `embedding vector(N)` column added by ensure_vector_schema() once
++        -- the embedder's dimension is known (pgvector needs a fixed width
++        -- at column-creation time; N isn't known until the embed model
++        -- loads at startup).
+     )
+     """,
+ 
+-    # ── Phase 3 ──────────────────────────────────────────────────────────
+     """
+     CREATE TABLE IF NOT EXISTS memory (
+         id              TEXT PRIMARY KEY,
+@@ -78,12 +142,11 @@ _DDL: list[str] = [
+         scope           TEXT NOT NULL DEFAULT 'global'
+                             CHECK(scope IN ('session','global')),
+         content         TEXT NOT NULL,
+-        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+     )
+     """,
+ 
+-    # ── Phase 4: versioning ───────────────────────────────────────────────
+-    # Retired document versions — keeps old chunk records for audit / rollback
++    # ── document versioning ─────────────────────────────────────────────
+     """
+     CREATE TABLE IF NOT EXISTS document_versions (
+         id           TEXT PRIMARY KEY,
+@@ -92,11 +155,13 @@ _DDL: list[str] = [
+         filename     TEXT NOT NULL,
+         content_hash TEXT,
+         chunk_count  INTEGER NOT NULL DEFAULT 0,
+-        retired_at   TEXT NOT NULL DEFAULT (datetime('now'))
++        retired_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+     )
+     """,
+ 
+-    # ── Phase 5: knowledge graph ──────────────────────────────────────────
++    # ── knowledge graph (system of record; FalkorDB, if enabled, is a
++    #    derived/rebuildable Cypher view synced from these two tables -- see
++    #    backend/knowledge/falkor_store.py, left untouched by this migration) ──
+     """
+     CREATE TABLE IF NOT EXISTS kg_nodes (
+         id          TEXT PRIMARY KEY,
+@@ -105,8 +170,8 @@ _DDL: list[str] = [
+         description TEXT,
+         source_doc  TEXT,
+         confidence  REAL NOT NULL DEFAULT 1.0,
+-        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+-        updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
++        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+     )
+     """,
+     """
+@@ -118,13 +183,31 @@ _DDL: list[str] = [
+         description   TEXT,
+         confidence    REAL NOT NULL DEFAULT 1.0,
+         source_doc    TEXT,
+-        created_at    TEXT NOT NULL DEFAULT (datetime('now'))
++        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
++    )
++    """,
++
++    # ── generic named "collection" store -----------------------------------
++    # Replaces Qdrant's schemaless named-collection API (used by the MCP
++    # weaviate_insert/weaviate_search tools and ConversationMemory
++    # archival, see pg_store.py). `embedding` column added by
++    # ensure_vector_schema() alongside chunks.embedding.
++    """
++    CREATE TABLE IF NOT EXISTS vector_items (
++        id          TEXT PRIMARY KEY,
++        collection  TEXT NOT NULL,
++        content     TEXT NOT NULL,
++        metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
++        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
++        content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
+     )
+     """,
+ 
+     # ── Indexes ───────────────────────────────────────────────────────────
+     "CREATE INDEX IF NOT EXISTS idx_messages_conv     ON messages(conversation_id)",
++    "CREATE INDEX IF NOT EXISTS idx_messages_tsv       ON messages USING GIN(content_tsv)",
+     "CREATE INDEX IF NOT EXISTS idx_chunks_doc        ON chunks(document_id)",
++    "CREATE INDEX IF NOT EXISTS idx_chunks_tsv         ON chunks USING GIN(content_tsv)",
+     "CREATE INDEX IF NOT EXISTS idx_memory_scope      ON memory(scope)",
+     "CREATE INDEX IF NOT EXISTS idx_memory_conv       ON memory(conversation_id)",
+     "CREATE INDEX IF NOT EXISTS idx_documents_status  ON documents(status)",
+@@ -134,38 +217,106 @@ _DDL: list[str] = [
+     "CREATE INDEX IF NOT EXISTS idx_kg_edges_source   ON kg_edges(source_id)",
+     "CREATE INDEX IF NOT EXISTS idx_kg_edges_target   ON kg_edges(target_id)",
+     "CREATE INDEX IF NOT EXISTS idx_kg_edges_relation ON kg_edges(relation_type)",
++    "CREATE INDEX IF NOT EXISTS idx_vector_items_coll ON vector_items(collection)",
++    "CREATE INDEX IF NOT EXISTS idx_vector_items_tsv  ON vector_items USING GIN(content_tsv)",
+ ]
+ 
+ 
+ class Database:
+-    """Async SQLite gateway. Single connection, WAL mode, foreign keys ON."""
++    """Async Postgres gateway (pgembed-managed instance, pooled psycopg3 client)."""
+ 
+-    def __init__(self, path: str) -> None:
+-        self._path = Path(path)
+-        self._conn: aiosqlite.Connection | None = None
++    def __init__(self, data_dir: str, database: str = "paeka") -> None:
++        self._data_dir = Path(data_dir)
++        self._database = database
++        self._pool: AsyncConnectionPool | None = None
++        self._vector_dim: int | None = None
+ 
+     async def connect(self) -> None:
+-        self._path.parent.mkdir(parents=True, exist_ok=True)
+-        # [FIX] Use a local variable for the calls below, not self._conn
+-        # directly -- same reasoning as backend/retrieval/qdrant_store.py's
+-        # connect() fix. pyright doesn't narrow instance attributes across
+-        # statements the way it does local variables; this file already
+-        # uses the correct pattern elsewhere (the assert at line ~170 and
+-        # the _require-style helper just below close()), connect() just
+-        # hadn't been brought in line with it.
+-        conn = await aiosqlite.connect(self._path)
+-        conn.row_factory = aiosqlite.Row
+-        await conn.execute("PRAGMA journal_mode=WAL")
+-        await conn.execute("PRAGMA foreign_keys=ON")
+-        await conn.execute("PRAGMA synchronous=NORMAL")
+-        self._conn = conn
+-        await self._migrate()
+-        logger.info("SQLite connected: %s", self._path)
++        import asyncio
++
++        import pgembed
++        import psycopg as _psycopg
++
++        self._data_dir.mkdir(parents=True, exist_ok=True)
++
++        # pgembed.get_server() is a blocking call (initdb + starts a real
++        # `postgres` process, waits for it to accept connections) -- run
++        # it off the event loop rather than stalling every other startup
++        # task behind it.
++        server = await asyncio.to_thread(pgembed.get_server, str(self._data_dir))
++
++        # [FIX] server.psql() shells out to the bundled psql binary via
++        # subprocess and segfaulted under direct testing in this sandbox
++        # (unrelated to Postgres itself -- psycopg connecting to the same
++        # server works fine, confirmed side-by-side). Avoiding the psql
++        # subprocess entirely and doing both CREATE DATABASE and CREATE
++        # EXTENSION through plain psycopg removes that whole failure
++        # surface rather than working around one instance of it --
++        # pgembed's own create_extension() also turned out to be a thin
++        # wrapper over the same broken psql() path, so it doesn't help
++        # here either.
++        #
++        # CREATE DATABASE has no IF NOT EXISTS in Postgres, so connect to
++        # the default `postgres` database first, attempt it, and swallow
++        # the duplicate-database error on every startup after the first.
++        admin_uri = server.get_uri()  # default 'postgres' database
++        async with await _psycopg.AsyncConnection.connect(admin_uri, autocommit=True) as admin_conn:
++            try:
++                await admin_conn.execute(f'CREATE DATABASE "{self._database}"')
++            except _psycopg.errors.DuplicateDatabase:
++                pass
++
++        dsn = server.get_uri(self._database)
++
++        async with await _psycopg.AsyncConnection.connect(dsn, autocommit=True) as ext_conn:
++            await ext_conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
++
++        self._pool = AsyncConnectionPool(
++            conninfo=dsn,
++            min_size=1,
++            max_size=8,
++            kwargs={"row_factory": dict_row, "autocommit": True},
++            open=False,
++        )
++        await self._pool.open(wait=True)
++
++        async with self._pool.connection() as conn:
++            for stmt in _DDL:
++                await conn.execute(stmt)
++
++        logger.info("Postgres connected (pgembed): db=%s dir=%s", self._database, self._data_dir)
++
++    async def ensure_vector_schema(self, dim: int) -> None:
++        """
++        Add the fixed-width pgvector `embedding` columns + HNSW indexes,
++        once the embedder's actual output dimension is known (called from
++        backend/api/app.py during retrieval pipeline startup). Idempotent
++        and safe to call every startup -- ALTER TABLE ... ADD COLUMN IF
++        NOT EXISTS and CREATE INDEX IF NOT EXISTS both no-op on repeat.
++
++        HNSW (not IVFFlat) because it needs no training/ANALYZE step and
++        works fine starting from an empty table -- IVFFlat's list count
++        needs to be tuned against existing row counts, which is exactly
++        the kind of ongoing-maintenance surface this migration is trying
++        to remove, not add.
++        """
++        assert self._pool is not None, "Database.connect() has not been called."
++        self._vector_dim = dim
++        async with self._pool.connection() as conn:
++            # Vectors live only in vector_items (collection='chunks' mirrors
++            # the old Qdrant 'chunks' collection 1:1, see pg_store.py) --
++            # not duplicated onto the relational `chunks` table too.
++            await conn.execute(f"ALTER TABLE vector_items ADD COLUMN IF NOT EXISTS embedding vector({dim})")
++            await conn.execute(
++                "CREATE INDEX IF NOT EXISTS idx_vector_items_embedding "
++                "ON vector_items USING hnsw (embedding vector_cosine_ops)"
++            )
++        logger.info("pgvector schema ready (dim=%d)", dim)
+ 
+     async def close(self) -> None:
+-        if self._conn:
+-            await self._conn.close()
+-            self._conn = None
++        if self._pool:
++            await self._pool.close()
++            self._pool = None
+ 
+     async def __aenter__(self) -> "Database":
+         await self.connect()
+@@ -174,28 +325,44 @@ class Database:
+     async def __aexit__(self, *_: object) -> None:
+         await self.close()
+ 
+-    async def _migrate(self) -> None:
+-        assert self._conn is not None
+-        for stmt in _DDL:
+-            await self._conn.execute(stmt)
+-        await self._conn.commit()
+-        logger.debug("Database schema applied.")
++    def _require_pool(self) -> AsyncConnectionPool:
++        if self._pool is None:
++            raise RuntimeError(
++                "Database.connect() was not called. Await db.connect() during "
++                "the FastAPI lifespan."
++            )
++        return self._pool
++
++    # ------------------------------------------------------------------
++    # Public interface -- kept identical to the old aiosqlite-backed
++    # Database class. Every consumer's SQL uses `?` placeholders; those
++    # are translated transparently, see _to_pg_placeholders() above.
++    # ------------------------------------------------------------------
++
++    async def execute(self, sql: str, params: tuple = ()) -> psycopg.AsyncCursor:
++        pool = self._require_pool()
++        async with pool.connection() as conn:
++            cursor = await conn.execute(_to_pg_placeholders(sql), params)
++            return cursor
++
++    async def fetchall(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
++        pool = self._require_pool()
++        async with pool.connection() as conn:
++            cursor = await conn.execute(_to_pg_placeholders(sql), params)
++            return await cursor.fetchall()
++
++    async def fetchone(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
++        pool = self._require_pool()
++        async with pool.connection() as conn:
++            cursor = await conn.execute(_to_pg_placeholders(sql), params)
++            return await cursor.fetchone()
+ 
+     @property
+-    def conn(self) -> aiosqlite.Connection:
+-        if self._conn is None:
+-            raise RuntimeError("Database.connect() has not been called.")
+-        return self._conn
+-
+-    async def execute(self, sql: str, params: tuple = ()) -> aiosqlite.Cursor:
+-        cursor = await self.conn.execute(sql, params)
+-        await self.conn.commit()
+-        return cursor
+-
+-    async def fetchall(self, sql: str, params: tuple = ()) -> list[aiosqlite.Row]:
+-        cursor = await self.conn.execute(sql, params)
+-        return await cursor.fetchall()
+-
+-    async def fetchone(self, sql: str, params: tuple = ()) -> aiosqlite.Row | None:
+-        cursor = await self.conn.execute(sql, params)
+-        return await cursor.fetchone()
++    def pool(self) -> AsyncConnectionPool:
++        """Direct pool access for callers that need transactional control
++        (multi-statement transactions) beyond the single-statement
++        execute/fetchall/fetchone helpers above."""
++        return self._require_pool()
++
++
++
+diff --git a/backend/tools/diagnostics.py b/backend/tools/diagnostics.py
+index be99cb1..3eca2c6 100644
+--- a/backend/tools/diagnostics.py
++++ b/backend/tools/diagnostics.py
+@@ -1,7 +1,14 @@
+ """
+ backend/tools/diagnostics.py
+ ==============================
+-Service health diagnostic tool for the Ollama + Qdrant stack.
++Service health diagnostic tool for the Ollama + PAEKA API stack.
++
++[MIGRATION] The old Qdrant HTTP health-check entry is removed: Postgres
++(via pgembed) now runs in-process rather than as a separate service with
++its own port to probe, so there's nothing standalone to check here --
++Database.connect() succeeding during FastAPI startup is that signal, and
++if it hadn't succeeded the API process itself wouldn't be up to answer
++this tool's own /api/health check below.
+ """
+ 
+ from __future__ import annotations
+@@ -30,24 +37,20 @@ def _build_services() -> list[dict]:
+     """
+     Resolve actual configured hosts/ports rather than assuming everything
+     is on localhost -- true for the native dev setup, false as soon as
+-    Ollama/Qdrant move into their own containers reachable only by
+-    service name.
++    Ollama moves into its own container reachable only by service name.
+     """
+     try:
+         from backend.shared.config import get_settings
+         settings = get_settings()
+         llm_host, llm_port   = _split(settings.llm.base_url, "localhost", 11434)
+-        qd_host,  qd_port    = _split(settings.retrieval.qdrant_url, "localhost", 6333)
+         api_port             = settings.server.port
+     except Exception as exc:  # noqa: BLE001
+         logger.warning("diagnostics: falling back to localhost defaults (%s)", exc)
+         llm_host, llm_port = "localhost", 11434
+-        qd_host,  qd_port  = "localhost", 6333
+         api_port            = 8000
+ 
+     return [
+         {"name": "Ollama (LLM)",         "host": llm_host, "port": llm_port, "http_path": "/api/tags",  "critical": True},
+-        {"name": "Qdrant (vector DB)",   "host": qd_host,  "port": qd_port,  "http_path": "/healthz",   "critical": True},
+         # The API checking itself is always self-referential -- localhost
+         # is correct here even inside a container.
+         {"name": "PAEKA API",            "host": "localhost", "port": api_port, "http_path": "/api/health", "critical": False},
+diff --git a/main.py b/main.py
+index 4275c2f..4080ff0 100644
+--- a/main.py
++++ b/main.py
+@@ -3,11 +3,19 @@ main.py
+ =======
+ PAEKA application entrypoint.
+ 
+-Server: Granian (Rust-based ASGI, native WebSocket support, no dependency
+-on the 'websockets' Python package -- see pyproject.toml for why uvicorn
+-was dropped from our own deps; it's still present in the venv only because
+-the mcp package declares it as its own hard dependency for internal tooling,
+-unrelated to how PAEKA actually serves requests).
++Server: uvicorn (standard ASGI server).
++
++[MIGRATION] Replaces Granian. Granian's only justification in this
++codebase was "native WebSocket support" -- a grep of backend/ turns up
++zero WebSocket routes (chat streaming is sse-starlette, not ws), so the
++one feature that motivated the swap away from uvicorn was never actually
++used. Granian had also already needed a Windows-specific signal-
++propagation workaround (invoking granian.exe directly, bypassing `uv run`,
++to fix Ctrl+C not stopping the server -- see git history / FIXES.md for
++the old FIX-4). uvicorn is the FastAPI-recommended default, `mcp` already
++pulls it in transitively today, and it doesn't have that Windows signal
++quirk, so scripts/start_fixed.ps1 no longer needs a special-cased launch
++path either.
+ 
+ Run:
+     uv run python main.py
+@@ -24,8 +32,8 @@ CLI dispatch, never on a bare direct call.
+ `if __name__ == "__main__": serve()` was exactly that direct call, so
+ `host` was literally an OptionInfo object, not None. `host or
+ settings.server.host` then evaluated to the OptionInfo (truthy, so `or`
+-never reached the real fallback), and Granian's SocketSpec construction
+-failed trying to cast it to a string.
++never reached the real fallback), and uvicorn's own config construction
++would fail the same way if this weren't guarded against.
+ 
+ Fix: the actual serving logic lives in _run_server(), a plain function
+ with ordinary Python defaults (None). Both the __main__ block and the
+@@ -42,7 +50,7 @@ import typer
+ from backend.api.app import create_app
+ from backend.shared.config import get_settings
+ 
+-# ASGI application object - referenced by Granian as "main:app"
++# ASGI application object - referenced by uvicorn as "main:app"
+ app = create_app()
+ 
+ cli = typer.Typer(name="paeka", add_completion=False)
+@@ -57,20 +65,17 @@ def _run_server(host: str | None = None, port: int | None = None) -> None:
+     real None values, not OptionInfo sentinels, so `host or settings...`
+     falls through to the configured default correctly either way.
+     """
+-    from granian import Granian
++    import uvicorn
+ 
+     settings = get_settings()
+ 
+-    Granian(
+-        target="main:app",
+-        address=host or settings.server.host,
++    uvicorn.run(
++        "main:app",
++        host=host or settings.server.host,
+         port=port or settings.server.port,
+-        interface="asgi",
+         workers=1,
+-        websockets=True,
+-        log_enabled=True,
+         log_level="info",
+-    ).serve()
++    )
+ 
+ 
+ @cli.command()
+@@ -78,7 +83,7 @@ def serve(
+     host: str = typer.Option(None, help="Override server host"),
+     port: int = typer.Option(None, help="Override server port"),
+ ) -> None:
+-    """Start the PAEKA server via Granian (CLI entrypoint: `paeka serve`)."""
++    """Start the PAEKA server via uvicorn (CLI entrypoint: `paeka serve`)."""
+     # By the time Click/Typer calls this, host/port are already resolved
+     # real values (str/int or None) -- never OptionInfo objects. Safe to
+     # hand straight to _run_server().
+diff --git a/pyproject.toml b/pyproject.toml
+index e82b114..c835682 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -9,11 +9,15 @@ dependencies = [
+     # -- Web framework -----------------------------------------------------
+     "fastapi>=0.115.0",
+ 
+-    # Granian: Rust-based ASGI server with native WebSocket support.
+-    # Replaces: uvicorn, wsproto, httptools, websockets (all four removed).
+-    # The websockets.legacy DeprecationWarning cannot occur because the
+-    # websockets package is not installed at all.
+-    "granian>=1.0.0",
++    # [MIGRATION] uvicorn replaces granian. granian's only real justification
++    # was "native WebSocket support" -- this app has zero WebSocket routes
++    # (chat streaming is sse-starlette), so that feature was never used, and
++    # granian had already needed a Windows-specific signal-propagation
++    # workaround (see the removed FIX-4 block in scripts/start_fixed.ps1).
++    # uvicorn is the FastAPI-recommended default and `mcp` already pulls it
++    # in transitively, so this also removes a second, unused ASGI server
++    # from the dependency tree rather than adding one.
++    "uvicorn[standard]>=0.32.0",
+ 
+     "sse-starlette>=2.1.0",
+     "python-multipart>=0.0.18",
+@@ -31,8 +35,31 @@ dependencies = [
+     "pydantic>=2.10.0",
+     "pydantic-settings>=2.7.0",
+ 
+-    # -- Database ----------------------------------------------------------
+-    "aiosqlite>=0.20.0",
++    # -- Database ------------------------------------------------------------
++    # [MIGRATION] Consolidated SQLite + Qdrant + Weaviate into a single
++    # embedded PostgreSQL instance. pgembed (fork of pgserver) ships
++    # pip-installable Postgres binaries for Linux/macOS/Windows -- including
++    # cp314 wheels, matching this project's Python 3.14 target -- and starts
++    # a real local `postgres` process via pgembed.get_server(data_dir), no
++    # admin rights or separate install step required (same "it just works"
++    # promise SQLite gave us, but with pgvector for embeddings and native
++    # tsvector/GIN full-text search for chat-history recall, in one engine).
++    #
++    # Deliberately NOT using pgembed-pgtextsearch: it requires a Rust build
++    # and is unavailable on Windows/Alpine per its own docs -- a hard no
++    # given how much of this project's own history is Windows-specific
++    # fixes. Postgres's built-in tsvector/ts_rank (no extension needed,
++    # every platform) covers the same BM25-style keyword search.
++    #
++    # pgembed-pgvector is pure-C, available on all three platforms.
++    "pgembed>=0.2.0",
++    "pgembed-pgvector>=0.2.0",
++    # psycopg3 async driver + connection pool. A pool (not a bare single
++    # connection) because FastAPI serves concurrent requests and psycopg's
++    # AsyncConnection, unlike aiosqlite.Connection, has no internal
++    # request queue serializing concurrent callers.
++    "psycopg[binary]>=3.2.0",
++    "psycopg-pool>=3.2.0",
+ 
+     # -- PyTorch -----------------------------------------------------------
+     # CPU-only by default. Ollama handles GPU inference natively.
+@@ -41,10 +68,10 @@ dependencies = [
+     "torch>=2.5.0",
+     "torchvision>=0.20.0",
+ 
+-    # -- Vector store: Qdrant (replaces Weaviate) --------------------------
+-    # Single binary (qdrant.exe), no Docker needed, no RAFT config.
+-    # AsyncQdrantClient provides native async without asyncio.to_thread.
+-    "qdrant-client>=1.9.0",
++    # [MIGRATION] qdrant-client removed. Vectors now live in the same
++    # Postgres instance as everything else, via pgembed-pgvector -- see
++    # backend/retrieval/pg_store.py. One less service to install/run/keep
++    # in sync (no more separate qdrant.exe process or config/qdrant.yaml).
+ 
+     # -- Embeddings & reranking --------------------------------------------
+     # [FIX] transformers wasn't pinned anywhere (only pulled in
+@@ -77,6 +104,14 @@ dependencies = [
+ 
+     # -- Knowledge graph ---------------------------------------------------
+     "networkx>=3.4.0",
++    # [ON HOLD] Left wired up exactly as-is for now during the Postgres
++    # consolidation -- KnowledgeGraphRepository's public interface
++    # (execute/fetchall/fetchone) is unchanged, so falkor_store.py's
++    # sync_from_sqlite(kg_repo) keeps working against the new Postgres-
++    # backed Database transparently. A snapshot of this file also lives at
++    # backend/knowledge/_archive/falkor_store.py for reference. Revisit
++    # whether Cypher traversal gets reimplemented as Postgres recursive
++    # CTEs (dropping this dependency) in a later pass.
+     # falkordblite depends on redislite, which does not support win32 --
+     # excluded on Windows via environment marker so `uv sync` doesn't try
+     # (and fail) to build it there. FalkorGraphStore.connect() already
+diff --git a/scripts/start_fixed.ps1 b/scripts/start_fixed.ps1
+index 741fa0b..802aaf4 100644
+--- a/scripts/start_fixed.ps1
++++ b/scripts/start_fixed.ps1
+@@ -1,7 +1,7 @@
+ <#
+ .SYNOPSIS
+     PAEKA startup script - PowerShell 7 compatible
+-    Starts: Qdrant + Ollama + PAEKA API via Granian
++    Starts: Ollama + PAEKA API via uvicorn
+ 
+ .DESCRIPTION
+     Bugs fixed vs previous version:
+@@ -9,33 +9,30 @@
+              run while migrating. Data corruption risk is real but startup
+              should not be blocked during a transition period.
+ 
+-      FIX-2  Start-Process for qdrant.exe fails on OneDrive paths because
+-             Windows blocks unsigned executable launch from synced folders.
+-             Now uses full absolute path via cmd.exe /c as a bypass, with
+-             a clear manual fallback if that also fails.
+-
+       FIX-3  ollama list returns a PS7 string array, one element per line.
+              The -notmatch operator on an array returns non-matching elements
+              (always some, e.g. the header line) making the condition always
+              truthy. Fixed by piping through Where-Object for a line-level
+              contains check.
+ 
+-      FIX-4  uv run granian on Python 3.14 Windows: the uv subprocess
+-             wrapper changes signal propagation, causing the granian parent
+-             process to receive a phantom shutdown signal after workers start.
+-             Fixed by invoking the venv granian.exe directly, bypassing uv.
++    [MIGRATION] Qdrant startup (old STEP 1) and the Granian launch
++    workaround (old FIX-4) are both removed. Vector storage now lives
++    inside the same embedded Postgres instance as everything else
++    (backend/shared/database.py + backend/retrieval/pg_store.py, via
++    pgembed) -- pgembed starts and stops that Postgres process itself from
++    inside the Python process, so there is nothing for this script to
++    launch or health-check separately anymore. uvicorn doesn't have
++    Granian's uv-subprocess signal-propagation quirk on Windows, so the
++    old FIX-4 direct-.exe-invocation workaround is no longer needed either.
+ 
+ .EXAMPLE
+     pwsh .\scripts\start_fixed.ps1
+-    pwsh .\scripts\start_fixed.ps1 -SkipQdrant
+     pwsh .\scripts\start_fixed.ps1 -SkipOllama
+ #>
+ 
+ param(
+-    [switch] $SkipQdrant,
+     [switch] $SkipOllama,
+-    [int]    $ApiPort    = 8000,
+-    [int]    $QdrantPort = 6333
++    [int]    $ApiPort = 8000
+ )
+ 
+ Set-Location (Split-Path -Parent $PSScriptRoot)
+@@ -57,12 +54,14 @@ if (Test-Path '.env') {
+ 
+ # ---------------------------------------------------------------------------
+ # FIX-1: OneDrive warning (was hard exit)
+-# OneDrive file locks cause SQLite journal corruption and Qdrant index issues.
+-# This is a WARNING not a hard stop - move to C:\paeka when you can.
++# OneDrive file locks can corrupt an open Postgres data directory (WAL
++# files stay open continuously) just as badly as they could the old
++# SQLite/Qdrant files. This is a WARNING not a hard stop - move to
++# C:\paeka when you can.
+ # ---------------------------------------------------------------------------
+ if ($PWD.Path -match 'OneDrive') {
+     Write-Warning "Running from OneDrive path: $($PWD.Path)"
+-    Write-Warning 'File locks from OneDrive sync can corrupt the SQLite and Qdrant databases.'
++    Write-Warning 'File locks from OneDrive sync can corrupt the embedded Postgres data directory.'
+     Write-Warning 'Move the project to C:\paeka before long-term use.'
+ }
+ 
+@@ -98,68 +97,10 @@ Write-Host '========================================================='
+ Write-Host ''
+ 
+ # ---------------------------------------------------------------------------
+-# STEP 1: Qdrant
+-# ---------------------------------------------------------------------------
+-if (-not $SkipQdrant) {
+-    Write-Host '[1/3] Starting Qdrant vector database...'
+-
+-    # Always check first - Qdrant may already be running from a previous start
+-    $qdrantUp = $false
+-    try {
+-        $r = Invoke-WebRequest -Uri "http://localhost:$QdrantPort/healthz" `
+-             -Method Get -TimeoutSec 2 -ErrorAction Stop -SkipHttpErrorCheck
+-        if ($r.StatusCode -eq 200) { $qdrantUp = $true }
+-    } catch { }
+-
+-    if ($qdrantUp) {
+-        Write-Host "  [OK] Qdrant already running at http://localhost:$QdrantPort"
+-    } elseif (Test-Path 'bin\qdrant.exe') {
+-        New-Item -ItemType Directory -Force -Path 'database\qdrant' | Out-Null
+-
+-        # FIX-2: Start-Process fails on OneDrive paths due to Windows blocking
+-        # unsigned executable launch from synced folders. Use cmd.exe /c as
+-        # a bypass - cmd.exe is a trusted Windows binary and is not blocked.
+-        # Full absolute paths are required because cmd.exe has a different CWD.
+-        $qdrantExe    = Join-Path $PWD.Path 'bin\qdrant.exe'
+-        $qdrantConfig = Join-Path $PWD.Path 'config\qdrant.yaml'
+-        $cmdArgs      = "/c start /min `"Qdrant`" `"$qdrantExe`" --config-path `"$qdrantConfig`""
+-
+-        $launched = $false
+-        try {
+-            Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdArgs -ErrorAction Stop
+-            $launched = $true
+-        } catch {
+-            Write-Warning "Could not launch Qdrant automatically: $_"
+-        }
+-
+-        if ($launched) {
+-            $ready = Wait-Http -Uri "http://localhost:$QdrantPort/healthz" `
+-                                -Name 'Qdrant' -MaxAttempts 20 -SleepSeconds 2
+-            if (-not $ready) {
+-                Write-Warning 'Qdrant did not respond. Start it manually in a separate terminal:'
+-                Write-Warning "  .\bin\qdrant.exe --config-path config\qdrant.yaml"
+-                Write-Warning 'Then re-run this script with -SkipQdrant'
+-            }
+-        } else {
+-            Write-Warning 'Automatic Qdrant launch failed (common on OneDrive paths).'
+-            Write-Warning 'Start Qdrant manually in a separate terminal:'
+-            Write-Warning "  .\bin\qdrant.exe --config-path config\qdrant.yaml"
+-            Write-Warning 'Once running, re-run this script with -SkipQdrant'
+-        }
+-    } else {
+-        Write-Warning 'bin\qdrant.exe not found.'
+-        Write-Warning 'Download from: https://github.com/qdrant/qdrant/releases'
+-        Write-Warning 'Look for: qdrant-x86_64-pc-windows-msvc.zip'
+-        Write-Warning 'Extract qdrant.exe into the bin\ folder.'
+-    }
+-}
+-
+-# ---------------------------------------------------------------------------
+-# STEP 2: Ollama
++# STEP 1: Ollama
+ # ---------------------------------------------------------------------------
+ if (-not $SkipOllama) {
+-    Write-Host ''
+-    Write-Host '[2/3] Checking Ollama...'
++    Write-Host '[1/2] Checking Ollama...'
+ 
+     if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
+         Write-Error 'ollama not found on PATH. Install from: https://ollama.com/download/windows'
+@@ -206,14 +147,17 @@ if (-not $SkipOllama) {
+ }
+ 
+ # ---------------------------------------------------------------------------
+-# STEP 3: PAEKA API via Granian
++# STEP 2: PAEKA API via uvicorn
+ # ---------------------------------------------------------------------------
+ Write-Host ''
+-Write-Host '[3/3] Starting PAEKA API...'
++Write-Host '[2/2] Starting PAEKA API...'
+ 
+-New-Item -ItemType Directory -Force -Path 'database\sqlite' | Out-Null
+-New-Item -ItemType Directory -Force -Path 'data\uploads'    | Out-Null
+-New-Item -ItemType Directory -Force -Path 'logs'            | Out-Null
++# database\pg is the pgembed data directory (see backend/shared/config.py
++# DatabaseSettings.pg_data_dir) -- pgembed.get_server() creates/initdb's it
++# on first connect if missing, this just ensures the parent path exists.
++New-Item -ItemType Directory -Force -Path 'database\pg'   | Out-Null
++New-Item -ItemType Directory -Force -Path 'data\uploads'  | Out-Null
++New-Item -ItemType Directory -Force -Path 'logs'          | Out-Null
+ 
+ Write-Host ''
+ Write-Host '========================================================='
+@@ -224,25 +168,7 @@ Write-Host '  Press Ctrl+C to stop'
+ Write-Host '========================================================='
+ Write-Host ''
+ 
+-# FIX-4: uv run granian on Python 3.14 + Windows changes signal propagation.
+-# The uv subprocess wrapper intercepts SIGINT/SIGTERM, causing the granian
+-# parent to receive a phantom shutdown after worker startup completes.
+-# Fix: invoke granian.exe from the venv directly, bypassing uv entirely.
+-# The venv is always at .venv\Scripts\granian.exe after uv sync.
+-$granianExe = Join-Path $PWD.Path '.venv\Scripts\granian.exe'
+-
+-if (Test-Path $granianExe) {
+-    & $granianExe --interface asgi --host 0.0.0.0 --port $ApiPort --workers 1 main:app
+-} else {
+-    Write-Warning 'granian.exe not found in .venv\Scripts\. Running uv sync first...'
+-    uv sync
+-    if (Test-Path $granianExe) {
+-        & $granianExe --interface asgi --host 0.0.0.0 --port $ApiPort --workers 1 main:app
+-    } else {
+-        Write-Error 'granian could not be installed. Check pyproject.toml has granian>=1.0.0'
+-        exit 1
+-    }
+-}
++uv run uvicorn main:app --host 0.0.0.0 --port $ApiPort --workers 1
+ 
+ Write-Host ''
+ Write-Host 'PAEKA stopped.'
+diff --git a/tests/integration/test_api.py b/tests/integration/test_api.py
+index 0937f95..be9508c 100644
+--- a/tests/integration/test_api.py
++++ b/tests/integration/test_api.py
+@@ -1,8 +1,14 @@
+ """
+ tests/integration/test_api.py
+ ==============================
+-Integration tests — FastAPI test client with mocked LLM and in-memory SQLite.
+-No GPU, no Weaviate, no SGLang required to run these.
++Integration tests — FastAPI test client with mocked LLM and a real
++Postgres-backed Database (pgembed).
++
++[MIGRATION] "in-memory SQLite" is no longer accurate -- Database is
++Postgres-backed now (see tests/conftest.py for the shared-cluster/
++per-test-database fixture pattern this file uses via `client`'s
++pg_data_dir/unique_db_name parameters). No GPU, no Qdrant, no SGLang
++required to run these -- a real (but fast, ephemeral) Postgres is.
+ """
+ 
+ from __future__ import annotations
+@@ -21,8 +27,8 @@ def anyio_backend():
+ 
+ 
+ @pytest.fixture
+-async def client():
+-    """Async test client with mocked LLM and in-memory DB."""
++async def client(pg_data_dir, unique_db_name):
++    """Async test client with mocked LLM and a real Postgres-backed DB."""
+     # Patch get_settings before importing the app
+     with patch("backend.shared.config.get_settings") as mock_settings:
+         from backend.shared.config import (
+@@ -35,7 +41,7 @@ async def client():
+         settings.app = AppSettings()
+         settings.server = ServerSettings()
+         settings.llm = LLMSettings()
+-        settings.database = DatabaseSettings(sqlite_path=":memory:")
++        settings.database = DatabaseSettings(pg_data_dir=pg_data_dir, pg_database=unique_db_name)
+         settings.memory = MemorySettings(enabled=False)
+         settings.retrieval = RetrievalSettings(enabled=False)
+         settings.ingestion = IngestionSettings()
+@@ -70,7 +76,7 @@ async def client():
+         app = create_app()
+ 
+         # Wire state manually (bypass lifespan)
+-        db = Database(":memory:")
++        db = Database(pg_data_dir, database=unique_db_name)
+         await db.connect()
+ 
+         mock_llm = MagicMock()
+diff --git a/tests/unit/test_docling_integration.py b/tests/unit/test_docling_integration.py
+index 21d3d5b..bc9f4a5 100644
+--- a/tests/unit/test_docling_integration.py
++++ b/tests/unit/test_docling_integration.py
+@@ -182,15 +182,16 @@ def test_hybrid_chunker_produces_text_chunks():
+ 
+ 
+ @pytest.mark.anyio
+-async def test_pipeline_uses_hybrid_chunker_for_docling():
++async def test_pipeline_uses_hybrid_chunker_for_docling(pg_data_dir, unique_db_name):
+     """Pipeline should take the HybridChunker path for Docling documents."""
+     from backend.ingestion.pipeline import IngestionPipeline
+     from backend.ingestion.parsers.base import ParsedDocument, DocumentElement, ElementType
+     from backend.shared.config import RetrievalSettings, IngestionSettings
+     from backend.shared.database import Database
+ 
+-    # Minimal mocks
+-    db = Database(":memory:")
++    # [MIGRATION] Database is Postgres-backed now (pgembed) -- ":memory:"
++    # no longer applies, see tests/conftest.py.
++    db = Database(pg_data_dir, database=unique_db_name)
+     await db.connect()
+ 
+     store = MagicMock()
+diff --git a/tests/unit/test_knowledge_graph.py b/tests/unit/test_knowledge_graph.py
+index 1518124..6432ba5 100644
+--- a/tests/unit/test_knowledge_graph.py
++++ b/tests/unit/test_knowledge_graph.py
+@@ -2,7 +2,11 @@
+ tests/unit/test_knowledge_graph.py
+ ====================================
+ Unit tests for the knowledge graph repository.
+-Uses an in-memory SQLite database — no mocking required.
++
++[MIGRATION] Database is Postgres-backed now (pgembed) -- ":memory:" no
++longer applies. `db` uses the shared per-session pgembed cluster
++(tests/conftest.py) with a fresh, uniquely-named database per test, which
++reproduces the same full isolation ":memory:" gave for free.
+ """
+ 
+ from __future__ import annotations
+@@ -13,8 +17,8 @@ from backend.knowledge.graph import KnowledgeGraphRepository
+ 
+ 
+ @pytest.fixture
+-async def db():
+-    d = Database(":memory:")
++async def db(pg_data_dir, unique_db_name):
++    d = Database(pg_data_dir, database=unique_db_name)
+     await d.connect()
+     yield d
+     await d.close()
+diff --git a/tests/unit/test_wiki_builder.py b/tests/unit/test_wiki_builder.py
+index a6c1e07..989324d 100644
+--- a/tests/unit/test_wiki_builder.py
++++ b/tests/unit/test_wiki_builder.py
+@@ -3,13 +3,16 @@ tests/unit/test_wiki_builder.py
+ =================================
+ Unit tests for backend.knowledge.wiki_builder:
+ 
+-- The read-only tools (_build_tools) against a real (temp-file) SQLite
++- The read-only tools (_build_tools) against a real Postgres-backed
+   Database + KnowledgeGraphRepository -- these are the maintainer agent's
+   only way to see the corpus, so their correctness matters more than most
+   of the surrounding wiring.
+ - WikiBuilder.run()'s post-run bookkeeping (page discovery, missing-index
+   warning) against a fake agent that just writes files, without needing a
+   real LLM or FilesystemBackend.
++
++[MIGRATION] Database is Postgres-backed now (pgembed) -- see
++tests/conftest.py for the shared-cluster/per-test-database fixture pattern.
+ """
+ 
+ from __future__ import annotations
+@@ -24,8 +27,8 @@ from backend.shared.database import Database
+ 
+ 
+ @pytest.fixture()
+-async def db(tmp_path):
+-    database = Database(str(tmp_path / "test.db"))
++async def db(pg_data_dir, unique_db_name):
++    database = Database(pg_data_dir, database=unique_db_name)
+     await database.connect()
+     yield database
+     await database.close()

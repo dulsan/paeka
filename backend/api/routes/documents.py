@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import mimetypes
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
@@ -94,8 +95,8 @@ class DocumentOut(BaseModel):
     chunk_count: int
     parser_used: str | None
     version: int
-    created_at: str
-    updated_at: str
+    created_at: datetime
+    updated_at: datetime
 
 
 class ChunkOut(BaseModel):

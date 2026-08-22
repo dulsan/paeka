@@ -3,8 +3,9 @@ backend/shared/config.py
 ========================
 Application configuration.
 
-Change: RetrievalSettings gains qdrant_url field.
-        weaviate_url kept for backward compat but no longer used by app.py.
+Change: Consolidated database (Postgres via pgembed) replaces the old
+        SQLite + Qdrant + Weaviate trio -- see DatabaseSettings and
+        RetrievalSettings below.
 """
 
 from __future__ import annotations
@@ -71,7 +72,24 @@ class ModelSettings(BaseModel):
 
 
 class DatabaseSettings(BaseModel):
-    sqlite_path: str = "database/sqlite/paeka.db"
+    """
+    [MIGRATION] Single consolidated Postgres instance (via pgembed) replaces
+    the old trio of SQLite (chat/docs/kg) + Qdrant (vectors) + the dead
+    weaviate_store.py. pg_data_dir is the pgembed-managed PGDATA directory
+    -- it's created and initdb'd automatically on first connect if it
+    doesn't exist yet (see backend/shared/database.py). No server install,
+    no separate process to start.
+
+    embed_dim must match the embedder's output dimension (bge-m3 = 1024,
+    see RetrievalSettings.embed_model) -- it's needed up front because
+    pgvector column types are fixed-width. Database.ensure_vector_schema()
+    is called once at startup with the embedder's actual .dim, so this
+    field only matters if you change embedding models later and need the
+    column recreated to match.
+    """
+    pg_data_dir: str = "database/pg"
+    pg_database: str = "paeka"
+    embed_dim: int = 1024
 
 
 class MemorySettings(BaseModel):
@@ -84,11 +102,9 @@ class MemorySettings(BaseModel):
 class RetrievalSettings(BaseModel):
     enabled: bool = False
 
-    # Qdrant (primary vector store)
-    qdrant_url: str = "http://localhost:6333"
-
-    # Weaviate kept for backward compat - not used by current app.py
-    weaviate_url: str = "http://localhost:8090"
+    # [MIGRATION] qdrant_url / weaviate_url removed -- vectors now live in
+    # the app's own Postgres instance (backend/retrieval/pg_store.py),
+    # there's no separate vector service URL to configure.
 
     embed_model: str = "BAAI/bge-m3"
     embed_device: str = "cpu"

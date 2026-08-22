@@ -212,7 +212,7 @@ class GraphRefiner:
                 and new_type != node.entity_type
             ):
                 await self._repo._db.execute(
-                    "UPDATE kg_nodes SET entity_type=?, updated_at=datetime('now') WHERE id=?",
+                    "UPDATE kg_nodes SET entity_type=?, updated_at=now() WHERE id=?",
                     (new_type, node.id),
                 )
                 logger.debug(

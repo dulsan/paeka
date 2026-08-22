@@ -3,11 +3,19 @@ main.py
 =======
 PAEKA application entrypoint.
 
-Server: Granian (Rust-based ASGI, native WebSocket support, no dependency
-on the 'websockets' Python package -- see pyproject.toml for why uvicorn
-was dropped from our own deps; it's still present in the venv only because
-the mcp package declares it as its own hard dependency for internal tooling,
-unrelated to how PAEKA actually serves requests).
+Server: uvicorn (standard ASGI server).
+
+[MIGRATION] Replaces Granian. Granian's only justification in this
+codebase was "native WebSocket support" -- a grep of backend/ turns up
+zero WebSocket routes (chat streaming is sse-starlette, not ws), so the
+one feature that motivated the swap away from uvicorn was never actually
+used. Granian had also already needed a Windows-specific signal-
+propagation workaround (invoking granian.exe directly, bypassing `uv run`,
+to fix Ctrl+C not stopping the server -- see git history / FIXES.md for
+the old FIX-4). uvicorn is the FastAPI-recommended default, `mcp` already
+pulls it in transitively today, and it doesn't have that Windows signal
+quirk, so scripts/start_fixed.ps1 no longer needs a special-cased launch
+path either.
 
 Run:
     uv run python main.py
@@ -24,8 +32,8 @@ CLI dispatch, never on a bare direct call.
 `if __name__ == "__main__": serve()` was exactly that direct call, so
 `host` was literally an OptionInfo object, not None. `host or
 settings.server.host` then evaluated to the OptionInfo (truthy, so `or`
-never reached the real fallback), and Granian's SocketSpec construction
-failed trying to cast it to a string.
+never reached the real fallback), and uvicorn's own config construction
+would fail the same way if this weren't guarded against.
 
 Fix: the actual serving logic lives in _run_server(), a plain function
 with ordinary Python defaults (None). Both the __main__ block and the
@@ -37,15 +45,53 @@ _run_server() rather than ever using the unresolved defaults itself.
 
 from __future__ import annotations
 
+import sys
+
 import typer
 
 from backend.api.app import create_app
 from backend.shared.config import get_settings
 
-# ASGI application object - referenced by Granian as "main:app"
+# ASGI application object - referenced by uvicorn as "main:app"
 app = create_app()
 
 cli = typer.Typer(name="paeka", add_completion=False)
+
+
+def _selector_loop_factory() -> "asyncio.AbstractEventLoop":
+    """
+    Custom uvicorn loop factory -- passed via uvicorn.Config(loop=...).
+
+    [FIX] A prior version of this function took a `use_subprocess`
+    argument and returned the *class* `asyncio.SelectorEventLoop`
+    (copying the shape of uvicorn's own built-in preset factories). That
+    crashed immediately on real Windows:
+        TypeError: BaseEventLoop.create_task() missing 1 required
+        positional argument: 'coro'
+    Root cause, found by reading Config.get_loop_factory()'s source line
+    by line: for a *custom* loop string (anything not one of the four
+    built-in preset names), the function does
+        return import_from_string(self.loop)
+    inside its else-branch -- an immediate return that never reaches the
+    `return loop_factory(use_subprocess=self.use_subprocess)` line at the
+    bottom. That final call only ever happens for the built-in presets.
+    For a custom string, whatever gets imported is handed to
+    asyncio.Runner as-is, as the already-final zero-argument
+    `Callable[[], AbstractEventLoop]` it expects -- so Runner called
+    *this* function with no arguments, got back the SelectorEventLoop
+    *class* (not an instance, since the old code never called it), and
+    then tried to use that uninstantiated class as if it were a live
+    loop object. `self._loop.create_task(coro, ...)` became an unbound
+    method call on the class, with `coro` consumed as the implicit
+    `self` -- exactly matching the "missing 1 required positional
+    argument: 'coro'" error.
+
+    Fix: zero required parameters, and actually instantiate and return a
+    real loop object.
+    """
+    import asyncio
+
+    return asyncio.SelectorEventLoop()
 
 
 def _run_server(host: str | None = None, port: int | None = None) -> None:
@@ -57,20 +103,18 @@ def _run_server(host: str | None = None, port: int | None = None) -> None:
     real None values, not OptionInfo sentinels, so `host or settings...`
     falls through to the configured default correctly either way.
     """
-    from granian import Granian
+    import uvicorn
 
     settings = get_settings()
 
-    Granian(
-        target="main:app",
-        address=host or settings.server.host,
+    uvicorn.run(
+        "main:app",
+        host=host or settings.server.host,
         port=port or settings.server.port,
-        interface="asgi",
         workers=1,
-        websockets=True,
-        log_enabled=True,
         log_level="info",
-    ).serve()
+        loop="main:_selector_loop_factory",
+    )
 
 
 @cli.command()
@@ -78,7 +122,7 @@ def serve(
     host: str = typer.Option(None, help="Override server host"),
     port: int = typer.Option(None, help="Override server port"),
 ) -> None:
-    """Start the PAEKA server via Granian (CLI entrypoint: `paeka serve`)."""
+    """Start the PAEKA server via uvicorn (CLI entrypoint: `paeka serve`)."""
     # By the time Click/Typer calls this, host/port are already resolved
     # real values (str/int or None) -- never OptionInfo objects. Safe to
     # hand straight to _run_server().

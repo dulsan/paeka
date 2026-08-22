@@ -6,14 +6,17 @@ FastMCP server exposing PAEKA's tools over the MCP protocol.
 Mounted directly inside the FastAPI app at /mcp (same process, no subprocess).
 ReActGraph discovers and calls these tools via backend/mcp/client.py.
 
-Tool naming: qdrant_search / qdrant_ingest / qdrant_snapshot
-  (renamed from the original weaviate_* naming used during the Weaviate
-  prototype phase, since this is the first time these files are actually
-  landing in the repository -- Qdrant has been the vector store since the
-  migration, so the tool names should reflect that from day one.)
+[MIGRATION] Tool names (qdrant_search / qdrant_ingest / qdrant_snapshot)
+are kept as-is even though Qdrant itself is retired -- the underlying
+store is now the app's own consolidated Postgres instance via pgvector
+(see backend/retrieval/pg_store.py). Renaming the tools would also
+require updating backend/agent/deep_orchestrator.py's HITL-gating dict
+(keyed by tool name) and backend/tools/schemas.py's tool-category list,
+for no functional benefit -- same precedent as chunks.weaviate_id staying
+put in backend/shared/database.py.
 
 Service injection: configure() is called once from app.py's lifespan after
-all services (Qdrant store, embedder, LLM) are initialised.
+all services (Postgres-backed vector store, embedder, LLM) are initialised.
 """
 
 from __future__ import annotations
@@ -46,17 +49,26 @@ mcp = FastMCP(
     # at all) has no functional downside for that usage pattern.
     stateless_http=True,
     instructions=(
-        "You are connected to the PAEKA local knowledge assistant. "
-        "Use qdrant_search to retrieve information from the local knowledge base. "
-        "Use qdrant_ingest to add new information. "
-        "Use graph_search to explore relationships between entities multiple "
-        "hops apart in the knowledge graph (e.g. 'how is X related to Y'). "
-        "Use web_search when you need current information not in the knowledge base."
+        "You are connected to PAEKA's hybrid GraphRAG knowledge store -- a place "
+        "the user deliberately curates with research and engineering knowledge "
+        "they want you to have, separate from anything you already know. "
+        "Use qdrant_search for semantic/keyword recall over that curated content. "
+        "Use graph_search when the question is about how entities relate to each "
+        "other multiple hops apart (e.g. 'how is X related to Y'), not just "
+        "'what is X'. Use qdrant_ingest when the user gives you something they "
+        "want remembered permanently. "
+        "Use web_search only when the answer isn't in the knowledge base at all."
     ),
 )
 
 # Service handles injected by configure() at FastAPI startup
-_store    = None   # QdrantStore
+_store    = None   # PgStore -- tool names below (qdrant_search etc.) kept
+                    # as-is on purpose: backend/agent/deep_orchestrator.py
+                    # hard-codes "qdrant_ingest" as both a call_tool()
+                    # string and a HITL-gating dict key, so renaming here
+                    # would require touching that gating logic too for zero
+                    # functional benefit -- same reasoning as chunks.weaviate_id
+                    # staying put in backend/shared/database.py.
 _embedder = None   # Embedder
 _llm      = None   # LLMProvider
 _web      = None   # WebSearchClient | None
@@ -78,20 +90,24 @@ def configure(
     _web      = web_client
     _falkor   = falkor
     logger.info(
-        "MCP server configured: qdrant=%s embedder=%s llm=%s web=%s graph=%s",
+        "MCP server configured: pg_store=%s embedder=%s llm=%s web=%s graph=%s",
         _store is not None, _embedder is not None, _llm is not None,
         _web is not None, _falkor is not None,
     )
 
 
 # ---------------------------------------------------------------------------
-# Tool: Qdrant semantic search
+# Tool: semantic search (Postgres/pgvector under the hood)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
 async def qdrant_search(query: str, limit: int = 5, collection: str = "chunks") -> str:
     """
-    Perform a semantic vector search across the local Qdrant knowledge base.
+    Perform a semantic vector search across the local knowledge base.
+
+    [MIGRATION] Now backed by pgvector inside PAEKA's own Postgres
+    instance rather than a separate Qdrant service -- tool name kept
+    as-is, see the _store comment above for why.
 
     Returns the most relevant text passages from ingested documents,
     ranked by cosine similarity to the query.
@@ -99,10 +115,10 @@ async def qdrant_search(query: str, limit: int = 5, collection: str = "chunks") 
     Args:
         query: Natural language search query.
         limit: Number of results to return (1-20, default 5).
-        collection: Qdrant collection name (default 'chunks').
+        collection: Named collection to search (default 'chunks').
     """
     if _store is None or _embedder is None:
-        return "Qdrant is not available (retrieval disabled in settings)."
+        return "The knowledge base is not available (retrieval disabled in settings)."
 
     from backend.tools.schemas import WeaviateSearchArgs
     try:
@@ -172,7 +188,7 @@ async def graph_search(entity: str, max_hops: int = 2) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Tool: Qdrant ingest
+# Tool: ingest (Postgres/pgvector under the hood)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -183,7 +199,11 @@ async def qdrant_ingest(
     collection: str = "chunks",
 ) -> str:
     """
-    Ingest a piece of text into the local Qdrant knowledge base.
+    Ingest a piece of text into the local knowledge base.
+
+    [MIGRATION] Now backed by pgvector inside PAEKA's own Postgres
+    instance rather than a separate Qdrant service -- tool name kept
+    as-is, see the _store comment above for why.
 
     Embeds the content with bge-m3 and stores it as a searchable vector.
     Use this when the user provides information they want PAEKA to remember.
@@ -192,10 +212,10 @@ async def qdrant_ingest(
         content: Text content to ingest.
         title: Optional title or filename for the content.
         source: Source label (default 'agent').
-        collection: Target Qdrant collection (default 'chunks').
+        collection: Target collection (default 'chunks').
     """
     if _store is None or _embedder is None:
-        return "Qdrant is not available."
+        return "The knowledge base is not available."
 
     from backend.tools.schemas import WeaviateIngestArgs
     try:
@@ -213,48 +233,46 @@ async def qdrant_ingest(
             metadata={"title": args.title, "source": args.source},
             collection_name=args.collection,
         )
-        return f"Ingested successfully. Point ID: {point_id}"
+        return f"Ingested successfully. ID: {point_id}"
     except Exception as exc:
         logger.error("qdrant_ingest failed: %s", exc)
         return f"Ingest error: {exc}"
 
 
 # ---------------------------------------------------------------------------
-# Tool: Qdrant snapshot (create / list)
+# Tool: snapshot (create / list) -- Postgres pg_dump under the hood
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-async def qdrant_snapshot(action: str, collection: str = "chunks") -> str:
+async def qdrant_snapshot(action: str) -> str:
     """
-    Create or list Qdrant collection snapshots.
+    Create or list whole-database Postgres backups (pg_dump).
 
-    Use 'create' before risky bulk ingestion. Use 'list' to see existing
-    snapshots. Restore is not yet implemented through this tool -- use the
-    Qdrant dashboard at http://localhost:6333/dashboard for manual recovery.
+    [MIGRATION] Tool name kept as-is (see the _store comment above), but
+    the implementation is now a whole-database pg_dump rather than a
+    per-collection Qdrant snapshot -- broader in scope (dumps chat
+    history, documents, the knowledge graph, and vectors together) since
+    everything now lives in one Postgres instance. Use 'create' before
+    risky bulk ingestion. Restore is manual: `psql <dsn> < snapshot.sql`.
 
     Args:
         action: 'create' or 'list'.
-        collection: Collection name (default 'chunks').
     """
     if _store is None:
-        return "Qdrant is not available."
+        return "The knowledge base is not available."
     if action not in ("create", "list"):
         return "Invalid action. Use 'create' or 'list'."
 
+    snapshot_dir = "database/backups"
     try:
-        client = _store._require_client()  # AsyncQdrantClient
         if action == "create":
-            result = await client.create_snapshot(collection_name=collection)
-            name = getattr(result, "name", str(result))
-            return f"Snapshot created: {name}"
+            path = await _store.create_snapshot(snapshot_dir)
+            return f"Snapshot created: {path}"
         else:
-            snapshots = await client.list_snapshots(collection_name=collection)
-            if not snapshots:
-                return f"No snapshots found for collection '{collection}'."
-            return "\n".join(
-                f"- {getattr(s, 'name', s)} ({getattr(s, 'creation_time', '?')})"
-                for s in snapshots
-            )
+            names = await _store.list_snapshots(snapshot_dir)
+            if not names:
+                return "No snapshots found."
+            return "\n".join(f"- {n}" for n in names)
     except Exception as exc:
         logger.error("qdrant_snapshot failed: %s", exc)
         return f"Snapshot error: {exc}"

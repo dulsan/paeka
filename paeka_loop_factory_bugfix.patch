@@ -1,0 +1,85 @@
+diff --git a/main.py b/main.py
+index af6857c..522926b 100644
+--- a/main.py
++++ b/main.py
+@@ -58,52 +58,40 @@ app = create_app()
+ cli = typer.Typer(name="paeka", add_completion=False)
+ 
+ 
+-def _selector_loop_factory(use_subprocess: bool = False):
++def _selector_loop_factory() -> "asyncio.AbstractEventLoop":
+     """
+     Custom uvicorn loop factory -- passed via uvicorn.Config(loop=...).
+ 
+-    [FIX] A prior fix here used asyncio.set_event_loop_policy(...) to
+-    force SelectorEventLoop on Windows. That had zero effect -- confirmed
+-    directly, running on real Windows: still hit the identical
+-    `psycopg.InterfaceError: Psycopg cannot use the 'ProactorEventLoop'`
+-    crash even with the policy set.
+-
+-    Root cause, found by reading uvicorn's own source (v0.52.4):
+-    Server.run() calls
+-        asyncio.run(self.serve(...), loop_factory=self.config.get_loop_factory())
+-    and uvicorn's built-in "asyncio" loop factory
+-    (uvicorn/loops/asyncio.py) is:
+-        def asyncio_loop_factory(use_subprocess=False):
+-            if sys.platform == "win32" and not use_subprocess:
+-                return asyncio.ProactorEventLoop
+-            return asyncio.SelectorEventLoop
+-    It unconditionally returns ProactorEventLoop on Windows and never
+-    consults set_event_loop_policy() at all -- and Python 3.14's
+-    loop_factory argument to asyncio.run() takes precedence over the
+-    (deprecated, and per Python's own docs increasingly inert) global
+-    policy system regardless of what policy is set.
+-
+-    Fix: point uvicorn's `loop=` Config option at this function instead
+-    of the "auto"/"asyncio" preset -- Config.get_loop_factory() accepts
+-    any "module:attr" import-string, not just the three built-in preset
+-    names, so this uses uvicorn's own supported extensibility point
+-    rather than fighting its internals. Behavior matches upstream exactly
+-    except for the one line that actually needed to change: Windows +
+-    single-worker (use_subprocess=False, our actual configuration here)
+-    now gets SelectorEventLoop instead of ProactorEventLoop. Windows +
+-    --reload/multi-worker (use_subprocess=True) still correctly gets
+-    ProactorEventLoop, since that mode's subprocess supervision genuinely
+-    needs it -- SelectorEventLoop's one real gap on Windows is asyncio's
+-    *native* subprocess primitives, which nothing else in this codebase
+-    uses (pgembed and the pg_dump snapshot helper both shell out via
+-    plain subprocess.run() inside asyncio.to_thread(), unaffected either
+-    way).
++    [FIX] A prior version of this function took a `use_subprocess`
++    argument and returned the *class* `asyncio.SelectorEventLoop`
++    (copying the shape of uvicorn's own built-in preset factories). That
++    crashed immediately on real Windows:
++        TypeError: BaseEventLoop.create_task() missing 1 required
++        positional argument: 'coro'
++    Root cause, found by reading Config.get_loop_factory()'s source line
++    by line: for a *custom* loop string (anything not one of the four
++    built-in preset names), the function does
++        return import_from_string(self.loop)
++    inside its else-branch -- an immediate return that never reaches the
++    `return loop_factory(use_subprocess=self.use_subprocess)` line at the
++    bottom. That final call only ever happens for the built-in presets.
++    For a custom string, whatever gets imported is handed to
++    asyncio.Runner as-is, as the already-final zero-argument
++    `Callable[[], AbstractEventLoop]` it expects -- so Runner called
++    *this* function with no arguments, got back the SelectorEventLoop
++    *class* (not an instance, since the old code never called it), and
++    then tried to use that uninstantiated class as if it were a live
++    loop object. `self._loop.create_task(coro, ...)` became an unbound
++    method call on the class, with `coro` consumed as the implicit
++    `self` -- exactly matching the "missing 1 required positional
++    argument: 'coro'" error.
++
++    Fix: zero required parameters, and actually instantiate and return a
++    real loop object.
+     """
+     import asyncio
+ 
+-    if sys.platform == "win32" and use_subprocess:
+-        return asyncio.ProactorEventLoop
+-    return asyncio.SelectorEventLoop
++    return asyncio.SelectorEventLoop()
+ 
+ 
+ def _run_server(host: str | None = None, port: int | None = None) -> None:

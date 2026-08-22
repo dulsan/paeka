@@ -9,11 +9,15 @@ dependencies = [
     # -- Web framework -----------------------------------------------------
     "fastapi>=0.115.0",
 
-    # Granian: Rust-based ASGI server with native WebSocket support.
-    # Replaces: uvicorn, wsproto, httptools, websockets (all four removed).
-    # The websockets.legacy DeprecationWarning cannot occur because the
-    # websockets package is not installed at all.
-    "granian>=1.0.0",
+    # [MIGRATION] uvicorn replaces granian. granian's only real justification
+    # was "native WebSocket support" -- this app has zero WebSocket routes
+    # (chat streaming is sse-starlette), so that feature was never used, and
+    # granian had already needed a Windows-specific signal-propagation
+    # workaround (see the removed FIX-4 block in scripts/start_fixed.ps1).
+    # uvicorn is the FastAPI-recommended default and `mcp` already pulls it
+    # in transitively, so this also removes a second, unused ASGI server
+    # from the dependency tree rather than adding one.
+    "uvicorn[standard]>=0.32.0",
 
     "sse-starlette>=2.1.0",
     "python-multipart>=0.0.18",
@@ -31,8 +35,38 @@ dependencies = [
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
 
-    # -- Database ----------------------------------------------------------
-    "aiosqlite>=0.20.0",
+    # -- Database ------------------------------------------------------------
+    # [MIGRATION] Consolidated SQLite + Qdrant + Weaviate into a single
+    # embedded PostgreSQL instance. pgembed (fork of pgserver) ships
+    # pip-installable Postgres binaries for Linux/macOS/Windows -- including
+    # cp314 wheels, matching this project's Python 3.14 target -- and starts
+    # a real local `postgres` process via pgembed.get_server(data_dir), no
+    # admin rights or separate install step required (same "it just works"
+    # promise SQLite gave us, but with pgvector for embeddings and native
+    # tsvector/GIN full-text search for chat-history recall, in one engine).
+    #
+    # Deliberately NOT using pgembed-pgtextsearch: it requires a Rust build
+    # and is unavailable on Windows/Alpine per its own docs -- a hard no
+    # given how much of this project's own history is Windows-specific
+    # fixes. Postgres's built-in tsvector/ts_rank (no extension needed,
+    # every platform) covers the same BM25-style keyword search.
+    #
+    # [FIX] pgembed-pgvector does not exist as a separate PyPI package --
+    # confirmed the hard way: `uv sync` failed to resolve it. Confirmed
+    # separately, during live testing against a real pgembed instance,
+    # that plain `pgembed` alone already bundles the pgvector extension
+    # binary -- `CREATE EXTENSION IF NOT EXISTS vector` succeeds directly
+    # against it with nothing else installed. This line was left over
+    # from earlier research (before live testing), which assumed
+    # extensions shipped as separate packages the way pgembed-pgtextsearch
+    # does; pgembed-pgvector never needed to exist as its own dependency.
+    "pgembed>=0.2.0",
+    # psycopg3 async driver + connection pool. A pool (not a bare single
+    # connection) because FastAPI serves concurrent requests and psycopg's
+    # AsyncConnection, unlike aiosqlite.Connection, has no internal
+    # request queue serializing concurrent callers.
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
 
     # -- PyTorch -----------------------------------------------------------
     # CPU-only by default. Ollama handles GPU inference natively.
@@ -41,10 +75,11 @@ dependencies = [
     "torch>=2.5.0",
     "torchvision>=0.20.0",
 
-    # -- Vector store: Qdrant (replaces Weaviate) --------------------------
-    # Single binary (qdrant.exe), no Docker needed, no RAFT config.
-    # AsyncQdrantClient provides native async without asyncio.to_thread.
-    "qdrant-client>=1.9.0",
+    # [MIGRATION] qdrant-client removed. Vectors now live in the same
+    # Postgres instance as everything else, via pgembed's bundled pgvector
+    # extension -- see backend/retrieval/pg_store.py. One less service to
+    # install/run/keep in sync (no more separate qdrant.exe process or
+    # config/qdrant.yaml).
 
     # -- Embeddings & reranking --------------------------------------------
     # [FIX] transformers wasn't pinned anywhere (only pulled in
@@ -77,6 +112,14 @@ dependencies = [
 
     # -- Knowledge graph ---------------------------------------------------
     "networkx>=3.4.0",
+    # [ON HOLD] Left wired up exactly as-is for now during the Postgres
+    # consolidation -- KnowledgeGraphRepository's public interface
+    # (execute/fetchall/fetchone) is unchanged, so falkor_store.py's
+    # sync_from_sqlite(kg_repo) keeps working against the new Postgres-
+    # backed Database transparently. A snapshot of this file also lives at
+    # backend/knowledge/_archive/falkor_store.py for reference. Revisit
+    # whether Cypher traversal gets reimplemented as Postgres recursive
+    # CTEs (dropping this dependency) in a later pass.
     # falkordblite depends on redislite, which does not support win32 --
     # excluded on Windows via environment marker so `uv sync` doesn't try
     # (and fail) to build it there. FalkorGraphStore.connect() already

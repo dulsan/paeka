@@ -1,7 +1,14 @@
 """
 backend/tools/diagnostics.py
 ==============================
-Service health diagnostic tool for the Ollama + Qdrant stack.
+Service health diagnostic tool for the Ollama + PAEKA API stack.
+
+[MIGRATION] The old Qdrant HTTP health-check entry is removed: Postgres
+(via pgembed) now runs in-process rather than as a separate service with
+its own port to probe, so there's nothing standalone to check here --
+Database.connect() succeeding during FastAPI startup is that signal, and
+if it hadn't succeeded the API process itself wouldn't be up to answer
+this tool's own /api/health check below.
 """
 
 from __future__ import annotations
@@ -30,24 +37,20 @@ def _build_services() -> list[dict]:
     """
     Resolve actual configured hosts/ports rather than assuming everything
     is on localhost -- true for the native dev setup, false as soon as
-    Ollama/Qdrant move into their own containers reachable only by
-    service name.
+    Ollama moves into its own container reachable only by service name.
     """
     try:
         from backend.shared.config import get_settings
         settings = get_settings()
         llm_host, llm_port   = _split(settings.llm.base_url, "localhost", 11434)
-        qd_host,  qd_port    = _split(settings.retrieval.qdrant_url, "localhost", 6333)
         api_port             = settings.server.port
     except Exception as exc:  # noqa: BLE001
         logger.warning("diagnostics: falling back to localhost defaults (%s)", exc)
         llm_host, llm_port = "localhost", 11434
-        qd_host,  qd_port  = "localhost", 6333
         api_port            = 8000
 
     return [
         {"name": "Ollama (LLM)",         "host": llm_host, "port": llm_port, "http_path": "/api/tags",  "critical": True},
-        {"name": "Qdrant (vector DB)",   "host": qd_host,  "port": qd_port,  "http_path": "/healthz",   "critical": True},
         # The API checking itself is always self-referential -- localhost
         # is correct here even inside a container.
         {"name": "PAEKA API",            "host": "localhost", "port": api_port, "http_path": "/api/health", "critical": False},

@@ -3,10 +3,8 @@ backend/retrieval/engine.py
 ============================
 Retrieval pipeline: embed -> hybrid_search -> rerank -> format_context.
 
-store is typed as QdrantStore. weaviate_store.py no longer exists as an
-importable module (weaviate-client was removed from pyproject.toml during
-the migration), so this import is load-bearing -- this exact line is what
-was crashing on startup.
+[MIGRATION] store is now PgStore (pgvector + native tsvector hybrid
+search inside the app's own Postgres instance), replacing QdrantStore.
 """
 
 from __future__ import annotations
@@ -16,7 +14,7 @@ import logging
 
 from backend.retrieval.embedder import Embedder
 from backend.retrieval.reranker import Reranker, RankedResult
-from backend.retrieval.qdrant_store import QdrantStore, SearchHit
+from backend.retrieval.pg_store import PgStore, SearchHit
 from backend.shared.config import RetrievalSettings
 
 logger = logging.getLogger(__name__)
@@ -25,7 +23,7 @@ logger = logging.getLogger(__name__)
 class RetrievalEngine:
     def __init__(
         self,
-        store: QdrantStore,
+        store: PgStore,
         embedder: Embedder,
         reranker: Reranker,
         settings: RetrievalSettings,
@@ -42,8 +40,9 @@ class RetrievalEngine:
     ) -> list[RankedResult]:
         """
         Full embed -> search -> rerank pipeline. Fully async:
-        encode_one runs in a thread pool, hybrid_search is awaited on
-        QdrantStore's native AsyncQdrantClient, reranker runs in a thread pool.
+        encode_one runs in a thread pool, hybrid_search is awaited against
+        PgStore (pgvector cosine + tsvector rank, fused with RRF), reranker
+        runs in a thread pool.
         """
         if not query.strip():
             return []
@@ -57,7 +56,7 @@ class RetrievalEngine:
             top_k=self._settings.top_k,
             alpha=alpha,
         )
-        logger.debug("Qdrant search returned %d candidates.", len(hits))
+        logger.debug("Hybrid search returned %d candidates.", len(hits))
 
         if not hits:
             return []

@@ -52,8 +52,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Starting PAEKA v%s [mode=%s] [observability=%s]",
                 settings.app.version, settings.deploy.mode, observability_active)
 
-    # 1. Database
-    db = Database(settings.database.sqlite_path)
+    # 1. Database (single consolidated Postgres instance via pgembed --
+    # replaces SQLite; vectors and full-text search share this instance
+    # too, see backend/retrieval/pg_store.py)
+    db = Database(settings.database.pg_data_dir, database=settings.database.pg_database)
     await db.connect()
     app.state.db = db
 
@@ -135,7 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     else:
         logger.info("Web search disabled (set PAEKA_TOOLS__WEB_SEARCH_ENABLED=true to enable)")
 
-    # 6. Retrieval + Agentic RAG pipeline (Qdrant)
+    # 6. Retrieval + Agentic RAG pipeline (Postgres/pgvector)
     app.state.retrieval      = None
     app.state.ingestion      = None
     app.state.vector_store   = None
@@ -147,7 +149,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         try:
             from backend.retrieval.embedder import get_embedder
             from backend.retrieval.reranker import get_reranker
-            from backend.retrieval.qdrant_store import QdrantStore
+            from backend.retrieval.pg_store import PgStore
             from backend.retrieval.engine import RetrievalEngine
             from backend.ingestion.pipeline import IngestionPipeline
             from backend.agent.graph import AgenticRAGPipeline
@@ -158,8 +160,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             reranker = get_reranker(settings.retrieval.reranker_model,
                                     settings.retrieval.reranker_device)
 
-            qdrant_url = getattr(settings.retrieval, "qdrant_url", "http://localhost:6333")
-            store = QdrantStore(url=qdrant_url, vector_dim=embedder.dim)
+            store = PgStore(db, vector_dim=embedder.dim)
             await store.connect()
 
             app.state.vector_store = store
@@ -175,7 +176,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 web_client=app.state.web_client,
                 max_hops=settings.retrieval.max_hops,
             )
-            logger.info("Retrieval + Agentic RAG pipeline ready (Qdrant).")
+            logger.info("Retrieval + Agentic RAG pipeline ready (Postgres/pgvector).")
         except Exception as exc:
             logger.error("Retrieval init failed: %s", exc)
             logger.warning("Continuing without retrieval.")

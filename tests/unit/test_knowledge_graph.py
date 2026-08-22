@@ -2,7 +2,11 @@
 tests/unit/test_knowledge_graph.py
 ====================================
 Unit tests for the knowledge graph repository.
-Uses an in-memory SQLite database — no mocking required.
+
+[MIGRATION] Database is Postgres-backed now (pgembed) -- ":memory:" no
+longer applies. `db` uses the shared per-session pgembed cluster
+(tests/conftest.py) with a fresh, uniquely-named database per test, which
+reproduces the same full isolation ":memory:" gave for free.
 """
 
 from __future__ import annotations
@@ -13,8 +17,8 @@ from backend.knowledge.graph import KnowledgeGraphRepository
 
 
 @pytest.fixture
-async def db():
-    d = Database(":memory:")
+async def db(pg_data_dir, unique_db_name):
+    d = Database(pg_data_dir, database=unique_db_name)
     await d.connect()
     yield d
     await d.close()
