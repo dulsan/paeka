@@ -158,8 +158,16 @@ def _load_skill_dir(skill_dir: Path, skill_md: Path) -> Skill:
         import tomllib
         try:
             meta = tomllib.loads(m.group(1))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # [FIX-SILENT] Was `pass`. A typo in a skill's frontmatter
+            # silently degraded the skill to defaults (name=dirname,
+            # no temperature/tags) with no way to notice. Still
+            # non-fatal -- one bad skill must not break skill loading --
+            # but now it is visible.
+            logger.warning(
+                "Skill %s: invalid TOML frontmatter in %s (%s); "
+                "falling back to defaults.", skill_dir.name, skill_md.name, exc,
+            )
         body = raw[m.end():]
 
     # Also check for a separate config.toml (overrides frontmatter)

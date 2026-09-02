@@ -26,6 +26,7 @@ adapter-registration timing to get wrong -- see _vec_literal() below.
 
 from __future__ import annotations
 
+import asyncio as _asyncio
 import logging
 import uuid as _uuid
 from dataclasses import dataclass, field
@@ -117,18 +118,27 @@ class PgStore:
         if len(chunks) != len(vectors):
             raise ValueError("chunks and vectors must be the same length")
 
+        # [PERF-BATCH] Was one `await cur.execute(...)` per chunk: a full
+        # network round-trip each, 200 for a 200-chunk document. psycopg3
+        # pipelines executemany() into a single round-trip.
         ids: list[str] = []
-        async with self._db.pool.connection() as conn:
-            async with conn.cursor() as cur:
-                for props, vec in zip(chunks, vectors, strict=True):
-                    row_id = _uuid.uuid4().hex
-                    ids.append(row_id)
-                    await cur.execute(
+        params: list[tuple] = []
+        for props, vec in zip(chunks, vectors, strict=True):
+            row_id = _uuid.uuid4().hex
+            ids.append(row_id)
+            params.append((
+                row_id, _COLLECTION, props.get("content", ""),
+                _as_jsonb(props), _vec_literal(vec),
+            ))
+        if params:
+            async with self._db.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.executemany(
                         """
                         INSERT INTO vector_items (id, collection, content, metadata, embedding)
                         VALUES (%s, %s, %s, %s, %s::vector)
                         """,
-                        (row_id, _COLLECTION, props.get("content", ""), _as_jsonb(props), _vec_literal(vec)),
+                        params,
                     )
         logger.debug("Inserted %d chunks into vector_items", len(ids))
         return ids
@@ -231,28 +241,35 @@ class PgStore:
         fetch_n = max(top_k * 2, top_k)
         vec_param = _vec_literal(query_vector)
 
-        dense_rows = await _raw_fetchall(
-            self._db,
-            """
-            SELECT id, content, metadata, embedding <=> %s::vector AS distance
-            FROM vector_items
-            WHERE collection = %s
-            ORDER BY embedding <=> %s::vector
-            LIMIT %s
-            """,
-            (vec_param, _COLLECTION, vec_param, fetch_n),
-        )
-
-        keyword_rows = await _raw_fetchall(
-            self._db,
-            """
-            SELECT id, content, metadata, ts_rank(content_tsv, query) AS rank
-            FROM vector_items, plainto_tsquery('english', %s) AS query
-            WHERE collection = %s AND content_tsv @@ query
-            ORDER BY rank DESC
-            LIMIT %s
-            """,
-            (query_text, _COLLECTION, fetch_n),
+        # [PERF-GATHER] The dense and keyword queries are independent and
+        # each take its own pooled connection. They were awaited
+        # sequentially, so latency was dense + keyword; now it is
+        # max(dense, keyword). Requires >= 2 free pool connections, which
+        # the default pool provides; if the pool is saturated psycopg
+        # simply queues, same as before.
+        dense_rows, keyword_rows = await _asyncio.gather(
+            _raw_fetchall(
+                self._db,
+                """
+                SELECT id, content, metadata, embedding <=> %s::vector AS distance
+                FROM vector_items
+                WHERE collection = %s
+                ORDER BY embedding <=> %s::vector
+                LIMIT %s
+                """,
+                (vec_param, _COLLECTION, vec_param, fetch_n),
+            ),
+            _raw_fetchall(
+                self._db,
+                """
+                SELECT id, content, metadata, ts_rank(content_tsv, query) AS rank
+                FROM vector_items, plainto_tsquery('english', %s) AS query
+                WHERE collection = %s AND content_tsv @@ query
+                ORDER BY rank DESC
+                LIMIT %s
+                """,
+                (query_text, _COLLECTION, fetch_n),
+            ),
         )
 
         fused = _rrf_fuse(dense_rows, keyword_rows, alpha=alpha, k=_RRF_K)

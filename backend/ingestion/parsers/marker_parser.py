@@ -29,6 +29,7 @@ from backend.ingestion.parsers.base import (
     ElementType,
     ParsedDocument,
 )
+from backend.ingestion.parsers.markdown_ext import extract_facts, split_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,32 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _CODE_FENCE_RE = re.compile(r"^```")
 _TABLE_ROW_RE = re.compile(r"^\|.+\|$")
 _EQUATION_RE = re.compile(r"^\$\$.+\$\$$", re.DOTALL)
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S")
+_BLOCKQUOTE_RE = re.compile(r"^[ \t]*>")
+_HRULE_RE = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+
+
+def _is_structural_boundary(line: str) -> bool:
+    """
+    True if *line* starts a new structural block and must therefore end an
+    open paragraph.
+
+    [FIX-MD-BOUNDARY] Paragraph accumulation previously stopped only at a
+    blank line or a heading, so any table, fenced code block, equation, list
+    or blockquote that followed prose WITHOUT an intervening blank line was
+    swallowed into the paragraph and lost its element type. Markdown does not
+    require that blank line, and Docling's own output frequently omits it, so
+    this silently destroyed tables in real documents.
+    """
+    return bool(
+        _HEADING_RE.match(line)
+        or _CODE_FENCE_RE.match(line)
+        or _TABLE_ROW_RE.match(line.rstrip())
+        or _LIST_ITEM_RE.match(line)
+        or _BLOCKQUOTE_RE.match(line)
+        or _HRULE_RE.match(line)
+        or line.strip().startswith("$$")
+    )
 
 
 def parse(path: Path) -> ParsedDocument:
@@ -96,12 +123,37 @@ def parse_markdown_text(text: str, filename: str) -> ParsedDocument:
     Useful when another tool has already produced Markdown and you want
     to run it through the same structural splitter.
     """
-    elements = _parse_markdown(text)
+    # [FIX-MD-FRONTMATTER] YAML frontmatter used to fall through to paragraph
+    # accumulation, which joined "---", every "key: value" line and the
+    # closing "---" into a single run-on TEXT element. The metadata was lost
+    # as structure and the raw YAML polluted the embedding text.
+    frontmatter, body = split_frontmatter(text)
+    elements = _parse_markdown(body)
+
+    meta: dict = {}
+    if frontmatter:
+        meta["frontmatter"] = frontmatter
+        for key in ("title", "aliases", "author", "created", "modified"):
+            if frontmatter.get(key):
+                meta[key] = frontmatter[key]
+
+    # Obsidian-flavoured facts: wikilink targets become graph edges, tags
+    # become filter metadata. Harmless on plain Markdown -- the lists are
+    # simply empty.
+    facts = extract_facts(text)
+    if facts.tags:
+        meta["tags"] = facts.tags
+    if facts.linked_notes:
+        meta["linked_notes"] = facts.linked_notes
+    if facts.block_anchors:
+        meta["block_anchors"] = facts.block_anchors
+
     return ParsedDocument(
         filename=filename,
         mime_type="text/markdown",
         elements=elements,
         parser_used="markdown",
+        metadata=meta,
     )
 
 
@@ -201,11 +253,15 @@ def _parse_markdown(text: str) -> list[DocumentElement]:
         if line.strip():
             para_lines = [line]
             i += 1
-            while i < len(lines) and lines[i].strip() and not _HEADING_RE.match(lines[i]):
+            while (
+                i < len(lines)
+                and lines[i].strip()
+                and not _is_structural_boundary(lines[i])
+            ):
                 para_lines.append(lines[i])
                 i += 1
             para_text = " ".join(para_lines).strip()
-            if len(para_text) > 10:
+            if para_text:
                 elements.append(DocumentElement(
                     element_type=ElementType.TEXT,
                     content=para_text,

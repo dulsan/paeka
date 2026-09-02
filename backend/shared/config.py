@@ -44,6 +44,13 @@ class LLMSettings(BaseModel):
     model: str = "paeka-qwen"
     model_path: str = ""
 
+    # Whether `model` can actually consume image content parts. Left False
+    # for a text-only GGUF such as Qwen3.5-9B: image parts are then
+    # replaced with a text placeholder at the proxy boundary rather than
+    # forwarded to a model that cannot read them. See
+    # backend/api/routes/openai_compat.py:_flatten_content.
+    vision_enabled: bool = False
+
     max_tokens: int = 4096
     temperature: float = 0.7
     top_p: float = 0.8
@@ -252,6 +259,16 @@ class ObsidianSettings(BaseModel):
     call) and adjust here -- no code changes needed.
     """
     enabled: bool = False
+
+    # INDEPENDENT of `enabled` above, which only gates the MCP tool bridge
+    # used by the deep orchestrator. This flag controls whether the
+    # OpenAI-compatible endpoint appends the `obsidian_vault` skill's
+    # syntax primer to the system prompt when it detects Obsidian syntax in
+    # the conversation. It needs no Obsidian-side setup at all, which is
+    # why it defaults on: it is what lets an external vault reached through
+    # a plugin (Vault Operator) get correct wikilink/frontmatter handling.
+    inject_syntax_primer: bool = True
+
     mcp_url: str = "http://127.0.0.1:27123/mcp/"
     api_key: str = ""
     verify_tls: bool = True

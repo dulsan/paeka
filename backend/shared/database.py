@@ -345,6 +345,27 @@ class Database:
             cursor = await conn.execute(_to_pg_placeholders(sql), params)
             return cursor
 
+    async def executemany(self, sql: str, params_seq: list[tuple]) -> None:
+        """
+        [PERF-BATCH] Execute one statement over many parameter tuples using
+        a single pool acquisition and psycopg3's pipelined executemany.
+
+        The previous pattern -- calling execute() in a Python for-loop --
+        acquired and released a pooled connection per row and paid a full
+        network round-trip per row. For a 200-chunk document that is 200
+        acquisitions and 200 round-trips instead of one of each.
+
+        No-ops on an empty sequence rather than opening a connection.
+        Semantics are otherwise identical to execute() per row, including
+        `?` placeholder translation.
+        """
+        if not params_seq:
+            return
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.executemany(_to_pg_placeholders(sql), params_seq)
+
     async def fetchall(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         pool = self._require_pool()
         async with pool.connection() as conn:

@@ -184,7 +184,10 @@ def _get_llama_url() -> str:
     # Env-var fallback so this works even if configure() was never called
     port = os.environ.get("PAEKA_LLM__LLAMA_PORT", "8080")
     base = os.environ.get("PAEKA_LLM__BASE_URL", f"http://localhost:{port}")
-    return base.rstrip("/v1").rstrip("/")
+    # [FIX-RSTRIP] str.rstrip(chars) strips a character *set*, not a
+    # suffix: "http://localhost:8081/v1".rstrip("/v1") -> ".../808".
+    # Only worked by luck on port 11434.
+    return base.removesuffix("/v1").removesuffix("/")
 
 
 def configure(llama_base_url: str) -> None:
@@ -197,7 +200,8 @@ def configure(llama_base_url: str) -> None:
         configure_chat(settings.llm.base_url)   # e.g. "http://localhost:8080"
     """
     global _LLAMA_BASE_URL
-    _LLAMA_BASE_URL = llama_base_url.rstrip("/v1").rstrip("/")
+    # [FIX-RSTRIP] see _get_llama_url() above -- removesuffix, not rstrip.
+    _LLAMA_BASE_URL = llama_base_url.removesuffix("/v1").removesuffix("/")
     logger.info("chat_control: llama.cpp base URL → %s", _LLAMA_BASE_URL)
 
 

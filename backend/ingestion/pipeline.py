@@ -321,20 +321,24 @@ class IngestionPipeline:
         # coroutine, and zip(chunks, wids) below would raise TypeError the
         # first time this path was hit.
         wids = await self._store.upsert_chunks(props, vectors)
-        for chunk, wid in zip(chunks, wids, strict=True):
-            await self._repo.add_chunk(
-                document_id=doc_id,
-                chunk_index=chunk.chunk_index,
-                content=chunk.content,
-                heading=chunk.heading,
-                page=chunk.page,
-                element_type=chunk.element_type,
-                weaviate_id=wid,   # column name kept as-is; renaming risks
-                                   # breaking existing SQLite databases for
-                                   # zero functional benefit -- this is just
-                                   # the vector store point ID, whichever
-                                   # store is in use.
-            )
+        # [PERF-BATCH] Was a per-chunk `await self._repo.add_chunk(...)`
+        # loop: one pool acquisition + one round-trip per chunk (200 of
+        # each for a 200-chunk PDF, all serial). Now one batched INSERT.
+        # `weaviate_id` column name kept as-is; renaming risks breaking
+        # existing databases for zero functional benefit -- it is just the
+        # vector store point ID, whichever store is in use.
+        await self._repo.bulk_add_chunks([
+            {
+                "document_id":  doc_id,
+                "chunk_index":  chunk.chunk_index,
+                "content":      chunk.content,
+                "heading":      chunk.heading,
+                "page":         chunk.page,
+                "element_type": chunk.element_type,
+                "weaviate_id":  wid,
+            }
+            for chunk, wid in zip(chunks, wids, strict=True)
+        ])
 
         await self._repo.set_chunk_count(doc_id, len(chunks))
         logger.info("Ingested %s -> %d chunks", filename, len(chunks))
@@ -374,12 +378,45 @@ def _deduplicate(
     vectors: list[list[float]],
     threshold: float,
 ) -> tuple[list[TextChunk], list[list[float]]]:
+    """
+    Greedy first-wins dedup: keep a chunk unless it is >= threshold
+    cosine-similar to something already kept.
+
+    [PERF-DEDUP] The comparison was a pure-Python _cosine() over every
+    kept vector, recomputing both norms each time -- O(N^2 * dim) with
+    Python-level arithmetic (~60M float ops for 200 chunks x 1024 dims).
+    Now one numpy dot product per candidate against the kept matrix.
+    Identical greedy semantics and identical iteration order, so the
+    selected chunk set is unchanged. Falls back to the original pure
+    Python path if numpy is unavailable.
+    """
+    try:
+        import numpy as np
+    except Exception:  # pragma: no cover - numpy is a hard dep in practice
+        np = None
+
     kept_c: list[TextChunk]   = []
     kept_v: list[list[float]] = []
-    for chunk, vec in zip(chunks, vectors, strict=True):
-        if not any(_cosine(vec, kv) >= threshold for kv in kept_v):
+    if np is not None:
+        kept_arr: list = []
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            v = np.asarray(vec, dtype=np.float32)
+            n = float(np.linalg.norm(v))
+            vn = v / n if n else v
+            if kept_arr:
+                # np.stack once per candidate is still far cheaper than
+                # the Python loop; sims is a single BLAS call.
+                sims = np.stack(kept_arr) @ vn
+                if bool((sims >= threshold).any()):
+                    continue
+            kept_arr.append(vn)
             kept_c.append(chunk)
             kept_v.append(vec)
+    else:
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            if not any(_cosine(vec, kv) >= threshold for kv in kept_v):
+                kept_c.append(chunk)
+                kept_v.append(vec)
     removed = len(chunks) - len(kept_c)
     if removed:
         logger.debug("Deduplication removed %d/%d chunks.", removed, len(chunks))

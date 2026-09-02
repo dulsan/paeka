@@ -19,8 +19,13 @@
 
 FROM ./Qwen3.5-9B-Q4_K_M.gguf
 
-# Context window (must match --ctx-size used previously with llama-server)
-PARAMETER num_ctx 32768
+# Context window. Raised from 32768 -> 65536 so multi-hop agent runs that
+# accumulate several full documents in the conversation don't overflow and
+# hard-fail. 65536 is well within Qwen3.5-9B's native context. KV-cache
+# cost roughly doubles vs 32k (~+1.5-2 GB); if the GPU OOMs on load, step
+# down to 49152 or 40960. After editing, rebuild:
+#   ollama create paeka-qwen -f models\qwen\Modelfile
+PARAMETER num_ctx 65536
 
 # GPU layers - 99 offloads all layers to the ADA 2000's VRAM
 PARAMETER num_gpu 99

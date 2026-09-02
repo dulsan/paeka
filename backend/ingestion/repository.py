@@ -145,6 +145,52 @@ class DocumentRepository:
             created_at=now,
         )
 
+    async def bulk_add_chunks(self, chunks: list[dict]) -> list[Chunk]:
+        """
+        [PERF-BATCH] Insert many chunk rows in one batched statement.
+
+        `chunks` is a list of dicts using the same keys as add_chunk():
+        document_id, chunk_index, content, and optionally heading, page,
+        element_type, weaviate_id. Returns the created Chunk objects in
+        input order, exactly as a sequence of add_chunk() calls would.
+
+        add_chunk() is kept for single-row callers; this is purely
+        additive.
+        """
+        if not chunks:
+            return []
+        now = _now()
+        built: list[Chunk] = []
+        params: list[tuple] = []
+        for c in chunks:
+            cid = str(uuid.uuid4())
+            obj = Chunk(
+                id=cid,
+                document_id=c["document_id"],
+                weaviate_id=c.get("weaviate_id"),
+                chunk_index=c["chunk_index"],
+                content=c["content"],
+                heading=c.get("heading", ""),
+                page=c.get("page", 0),
+                element_type=c.get("element_type", "text"),
+                created_at=now,
+            )
+            built.append(obj)
+            params.append((
+                obj.id, obj.document_id, obj.weaviate_id, obj.chunk_index,
+                obj.content, obj.heading, obj.page, obj.element_type, now,
+            ))
+        await self._db.executemany(
+            """
+            INSERT INTO chunks
+                (id, document_id, weaviate_id, chunk_index,
+                 content, heading, page, element_type, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            params,
+        )
+        return built
+
     async def delete_chunks(self, document_id: str) -> None:
         await self._db.execute(
             "DELETE FROM chunks WHERE document_id=?", (document_id,)

@@ -31,6 +31,7 @@ import logging
 import os
 import threading
 from pathlib import Path
+from typing import Any
 
 from backend.ingestion.parsers.base import (
     DocumentElement,
@@ -44,26 +45,34 @@ logger = logging.getLogger(__name__)
 # Converter singleton — thread-safe
 # ---------------------------------------------------------------------------
 
-_converter      = None
+# Keyed by force_ocr. [FIX-OCR-CACHE] Previously only the non-OCR converter
+# was cached, so every OCR parse reconstructed a DocumentConverter and
+# reloaded its detection/OCR models from scratch. Ingesting a folder of images
+# or scanned PDFs therefore paid the full model-load cost once per file.
+_converters: dict[bool, Any] = {}
 _converter_lock = threading.Lock()   # [FIX-LOCK]
+
+# Image formats have no text layer by definition, so OCR is the only way to
+# get anything out of them. See parse() below.
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
 
 
 def _get_converter(force_ocr: bool = False):
     """
-    Return the cached DocumentConverter singleton.
+    Return a cached DocumentConverter for the requested OCR mode.
     Thread-safe: uses a lock to prevent concurrent construction races.
     """
-    global _converter
-
-    # Fast path — already built (read without lock is safe because the
-    # variable is only ever written under the lock once).
-    if _converter is not None and not force_ocr:
-        return _converter
+    # Fast path — already built. Reading the dict without the lock is safe
+    # because entries are only ever added under it, never mutated.
+    cached = _converters.get(force_ocr)
+    if cached is not None:
+        return cached
 
     with _converter_lock:
-        # Re-check inside the lock (classic double-checked locking, now safe).
-        if _converter is not None and not force_ocr:
-            return _converter
+        # Re-check inside the lock (classic double-checked locking).
+        cached = _converters.get(force_ocr)
+        if cached is not None:
+            return cached
 
         try:
             from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -93,13 +102,28 @@ def _get_converter(force_ocr: bool = False):
         pipeline_options.generate_picture_images = False
         pipeline_options.images_scale            = 1.0
 
-        conv = DocumentConverter(
-            format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
-            }
-        )
-        if not force_ocr:
-            _converter = conv
+        # [FIX-OCR-IMAGE] InputFormat.IMAGE must be registered explicitly.
+        # Previously only InputFormat.PDF was, so image inputs silently fell
+        # back to Docling's DEFAULT pipeline options and ignored do_ocr
+        # entirely -- meaning an ingested .png produced zero text elements no
+        # matter what this function configured.
+        format_options = {
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+        }
+        try:
+            from docling.document_converter import ImageFormatOption
+            format_options[InputFormat.IMAGE] = ImageFormatOption(
+                pipeline_options=pipeline_options
+            )
+        except ImportError:
+            # Older Docling: images run through the PDF pipeline class anyway,
+            # so PdfFormatOption is an accurate stand-in.
+            format_options[InputFormat.IMAGE] = PdfFormatOption(
+                pipeline_options=pipeline_options
+            )
+
+        conv = DocumentConverter(format_options=format_options)
+        _converters[force_ocr] = conv
         return conv
 
 
@@ -129,6 +153,19 @@ def parse(path: Path, force_ocr: bool = False) -> ParsedDocument:
     The raw DoclingDocument is stored in metadata["docling_doc"] so the
     HybridChunker can operate on it directly without re-parsing.
     """
+    # [FIX-OCR-IMAGE] An image has no text layer, so OCR is the only way to
+    # extract anything from it. Enable it upfront rather than relying on the
+    # zero-text retry below: that retry was gated on suffix == ".pdf", so
+    # ingesting a .png produced an empty document, silently and every time.
+    # Doing it here also avoids paying for two full conversions per image.
+    if not force_ocr and path.suffix.lower() in _IMAGE_EXTS:
+        logger.info(
+            "Docling: '%s' is an image; enabling OCR upfront (images carry no "
+            "text layer). Expect a slower parse.",
+            path.name,
+        )
+        force_ocr = True
+
     converter = _get_converter(force_ocr=force_ocr)
 
     logger.info("Docling parsing: %s (ocr=%s)", path.name, force_ocr)
@@ -149,6 +186,15 @@ def parse(path: Path, force_ocr: bool = False) -> ParsedDocument:
         and len(e.content.strip()) > 10
     )
     suffix = path.suffix.lower()
+    if text_count == 0 and force_ocr:
+        # OCR already ran and still found nothing. Retrying would just burn
+        # another 30-300s, so surface it instead of silently returning empty.
+        logger.warning(
+            "Docling: zero text elements in '%s' even with OCR enabled. "
+            "The file may be blank, purely graphical, or an unsupported "
+            "variant. Ingested as an empty document.",
+            path.name,
+        )
     if text_count == 0 and suffix == ".pdf" and not force_ocr:
         logger.warning(
             "Docling: zero text elements found in '%s'. "

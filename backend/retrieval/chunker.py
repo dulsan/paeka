@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
@@ -257,6 +258,25 @@ def chunk_text(
 # Token-aware splitting (optional, uses transformers tokenizer)
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=4)
+def _get_tokenizer(tokenizer_name: str):
+    """
+    [PERF-TOK] AutoTokenizer.from_pretrained() re-reads and re-parses the
+    tokenizer files on every call (tens to hundreds of ms, and a HF cache
+    hit at minimum). count_tokens() and token_aware_chunk() both called it
+    per invocation, i.e. once per chunk. Cached per tokenizer name.
+
+    Returns None if transformers is unavailable or the load fails, so
+    callers keep their existing fallback behaviour. The None is cached
+    too, so a missing dependency is not retried on every chunk either.
+    """
+    try:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(tokenizer_name)
+    except Exception:
+        return None
+
+
 def count_tokens(text: str, tokenizer_name: str = "BAAI/bge-m3") -> int:
     """
     Count tokens in text using the bge-m3 tokenizer.
@@ -264,9 +284,10 @@ def count_tokens(text: str, tokenizer_name: str = "BAAI/bge-m3") -> int:
     Falls back to the 4-chars/token approximation if transformers is not
     available or the tokenizer cannot be loaded.
     """
+    tok = _get_tokenizer(tokenizer_name)
+    if tok is None:
+        return len(text) // 4
     try:
-        from transformers import AutoTokenizer
-        tok    = AutoTokenizer.from_pretrained(tokenizer_name)
         return len(tok.encode(text, add_special_tokens=True))
     except Exception:
         return len(text) // 4
@@ -289,10 +310,8 @@ def token_aware_chunk(
     str
         Text chunks, each guaranteed to be ≤ max_tokens tokens.
     """
-    try:
-        from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(tokenizer_name)
-    except Exception:
+    tok = _get_tokenizer(tokenizer_name)   # [PERF-TOK] cached
+    if tok is None:
         logger.warning(
             "token_aware_chunk: transformers not available, falling back to "
             "char-based splitting (4 chars/token approximation)."

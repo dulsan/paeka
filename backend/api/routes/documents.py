@@ -167,7 +167,9 @@ async def upload_document(
     def _open_dest():
         return open(dest, "wb")
 
-    loop = asyncio.get_event_loop()
+    # [FIX-LOOP] get_event_loop() is deprecated (and DeprecationWarning
+    # -> error in future Pythons) when called from a running coroutine.
+    loop = asyncio.get_running_loop()
     fh   = await loop.run_in_executor(None, _open_dest)
     try:
         while True:
