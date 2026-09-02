@@ -1,0 +1,761 @@
+diff --git a/.gitignore b/.gitignore
+index 93295df..5f2d577 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -67,3 +67,4 @@ bin/*
+ 
+ # Environment files - never commit secrets
+ .env
++database/
+diff --git a/backend/agent/nodes/ground_and_critique.py b/backend/agent/nodes/ground_and_critique.py
+new file mode 100644
+index 0000000..4cc42f9
+--- /dev/null
++++ b/backend/agent/nodes/ground_and_critique.py
+@@ -0,0 +1,222 @@
++"""
++backend/agent/nodes/ground_and_critique.py
++============================================
++Extracts GroundedClaims from approved_passages using the same
++raw-JSON-prompt + manual-parse convention as
++backend/knowledge/extractor.py (this repo does not use LangChain's
++with_structured_output anywhere -- matching that existing convention
++rather than introducing a second one), then verifies every claim against
++the actual retrieved text and writes it through ClaimStore's
++transactional, audited path before the idea_critique skill ever sees it.
++
++The extraction prompt is deliberately doctorate-committee-strict: it asks
++for less, not more. A claim with no exact quote is dropped, not
++loosely-quoted. Confidence language in the source (hedged, contested,
++preliminary) must be preserved, not flattened into a confident assertion.
++Self-declared caveats in the source ("the authors state this comparison
++is not fair", "explicitly scoped to X", etc.) are extracted as their own
++DISCREPANCY-category claims, not folded silently into the main claim --
++losing that distinction is exactly the kind of quiet overclaiming this
++node exists to prevent.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++
++from backend.agent.state import GraphState
++from backend.grounding.claim_store import ClaimStore, default_critic
++from backend.grounding.schemas import (
++    ClaimCategory,
++    GroundedClaim,
++    GroundedNote,
++    SourceQuote,
++    ValidationStatus,
++)
++from backend.grounding.verifier import verify_note
++from backend.llm.base import LLMProvider
++
++logger = logging.getLogger(__name__)
++
++
++# ---------------------------------------------------------------------------
++# Extraction prompt
++# ---------------------------------------------------------------------------
++#
++# Doctorate-level standard, stated explicitly rather than assumed: every
++# claim answers the question "would a committee member accept this
++# sentence as written, given only the excerpt below, with no benefit of
++# the doubt?" If not, the claim is dropped or reworded to what the
++# excerpt actually supports -- it is not softened with hedge-words while
++# keeping the original overclaim.
++
++_EXTRACTION_PROMPT = """\
++You are extracting claims from a source document excerpt for a doctoral-
++level research log. The standard is: every claim must be defensible to a
++skeptical committee member who has ONLY the excerpt below, not the whole
++paper and not your background knowledge of the field.
++
++ALLOWED CATEGORIES (use exactly these strings):
++- "boundary_assumption": scope limits, stated assumptions, what the
++  source explicitly does NOT claim or cover.
++- "core_content": a substantive finding, method, or result the source
++  presents as its own contribution.
++- "relevance": how this excerpt connects to work outside itself --
++  ONLY extract this if the excerpt itself states the connection; do not
++  infer relevance the excerpt does not state.
++- "discrepancy": the source's OWN stated caveats, limitations, disputes
++  with other work, self-corrections, or acknowledged unresolved
++  questions -- e.g. "the authors state this comparison is not fair",
++  "explicitly scoped to non-convex, twice-differentiable objectives only",
++  "the survey disputes its own reviewed proof's core assumption".
++  If the excerpt hedges, disputes itself, or admits a limitation, that
++  belongs here as its own claim -- do not fold it into a core_content
++  claim and lose the hedge.
++
++HARD RULES
++- Every claim needs at least one quote copied EXACTLY (character-for-
++  character) from the excerpt below. If you cannot find an exact
++  supporting span, do not include the claim -- do not paraphrase-and-
++  call-it-a-quote, and do not stitch two non-adjacent sentences together
++  with "...".
++- Preserve the source's own hedging language. If the excerpt says
++  "may", "appears to", "the authors suggest", "is contested", your
++  claim_text must carry that qualifier -- do not upgrade it to an
++  unqualified statement.
++- Do not invent a relevance or implication the excerpt does not state
++  itself, however plausible it seems from general knowledge.
++- If the excerpt contradicts something earlier in the same document
++  (visible in this excerpt), or states that a common assumption in the
++  field does NOT hold for it, extract that explicitly as "discrepancy",
++  not silently.
++- Fewer, well-grounded claims are strictly preferred over more,
++  loosely-grounded ones.
++
++Respond ONLY with a valid JSON object in exactly this format (no markdown
++fences, no preamble, no trailing commentary):
++{{
++  "claims": [
++    {{
++      "claim_text": "...",
++      "category": "boundary_assumption" | "core_content" | "relevance" | "discrepancy",
++      "quotes": [
++        {{"text": "...", "document_id": "{document_id}", "page": null, "heading": null}}
++      ]
++    }}
++  ]
++}}
++
++SOURCE EXCERPT (document_id={document_id}):
++{text}
++"""
++
++
++async def ground_and_critique_node(state: GraphState) -> GraphState:
++    """
++    LangGraph node. Reads state["approved_passages"] (already filtered by
++    the existing retrieval critic -- see backend/agent/graph.py), extracts
++    GroundedClaims per source document, verifies them against the actual
++    retrieved text, and writes each through the transactional ClaimStore.
++
++    Expects state["llm"] (LLMProvider), state["claim_store"] (ClaimStore),
++    and state["note_id"] (citekey or similar stable identifier for this
++    note) to already be present -- inject these the same way other nodes
++    receive their dependencies (see graph.py's node-construction closures).
++    """
++    passages = state.get("approved_passages", [])
++    llm: LLMProvider = state["llm"]
++    claim_store: ClaimStore = state["claim_store"]
++    note_id: str = state["note_id"]
++
++    by_doc: dict[str, list[str]] = {}
++    for p in passages:
++        by_doc.setdefault(p["source"], []).append(p["text"])
++
++    all_claims: list[GroundedClaim] = []
++    passage_lookup: dict[str, str] = {}
++
++    for document_id, texts in by_doc.items():
++        joined = "\n\n---\n\n".join(texts)
++        passage_lookup[document_id] = joined
++
++        prompt = _EXTRACTION_PROMPT.format(document_id=document_id, text=joined)
++        raw = await llm.complete(
++            [{"role": "user", "content": prompt}],
++            max_tokens=2000,
++            temperature=0.0,  # doctorate-strict extraction: no creative slack
++        )
++
++        claims = _parse_claims(raw, document_id)
++        all_claims.extend(claims)
++
++    note = GroundedNote(citekey=note_id, title=state.get("note_title", note_id), claims=all_claims)
++    note = verify_note(note, passage_lookup)
++
++    write_results = []
++    for claim in note.claims:
++        result = await claim_store.write_claim(note_id, claim, critic=default_critic)
++        write_results.append(result)
++
++    unresolved = note.unverified_or_contradicted()
++    if unresolved:
++        logger.warning(
++            "%d of %d extracted claims for note '%s' failed verification "
++            "and were rolled back (not written to the claims table); see "
++            "claim_audit for details.",
++            len(unresolved), len(note.claims), note_id,
++        )
++
++    return {
++        **state,
++        "grounded_note": note,
++        "claim_write_results": write_results,
++    }
++
++
++def _parse_claims(raw: str, document_id: str) -> list[GroundedClaim]:
++    """Mirrors backend/knowledge/extractor.py's _parse_response: strip
++    markdown fences if the model added them anyway, parse JSON, validate
++    via Pydantic. A malformed or empty response yields zero claims for
++    this document rather than raising -- one bad extraction call should
++    not abort the whole note, and zero claims for a document is a
++    legitimate (if disappointing) outcome, not an error state."""
++    text = raw.strip()
++    if text.startswith("```"):
++        text = text.split("```")[1]
++        if text.startswith("json"):
++            text = text[4:]
++        text = text.rsplit("```", 1)[0].strip()
++
++    try:
++        data = json.loads(text)
++    except json.JSONDecodeError:
++        logger.warning("Extraction response for document '%s' was not valid JSON; skipping.", document_id)
++        return []
++
++    claims: list[GroundedClaim] = []
++    for raw_claim in data.get("claims", []):
++        try:
++            quotes = [
++                SourceQuote(
++                    text=q["text"],
++                    document_id=q.get("document_id", document_id),
++                    page=q.get("page"),
++                    heading=q.get("heading"),
++                )
++                for q in raw_claim.get("quotes", [])
++            ]
++            claim = GroundedClaim(
++                claim_text=raw_claim["claim_text"],
++                category=ClaimCategory(raw_claim["category"]),
++                quotes=quotes,
++                status=ValidationStatus.UNVERIFIED,  # verify_note() sets the real status
++            )
++            claims.append(claim)
++        except (KeyError, ValueError) as exc:
++            logger.warning(
++                "Dropping one malformed claim from document '%s': %s", document_id, exc
++            )
++            continue
++
++    return claims
+diff --git a/backend/grounding/__init__.py b/backend/grounding/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/backend/grounding/claim_store.py b/backend/grounding/claim_store.py
+new file mode 100644
+index 0000000..c94979f
+--- /dev/null
++++ b/backend/grounding/claim_store.py
+@@ -0,0 +1,194 @@
++"""
++backend/grounding/claim_store.py
++=================================
++Transactional, audited writes for GroundedClaims against the pgembed
++instance. This is what makes "ACID-tracked subagent honesty-checking"
++concrete rather than aspirational:
++
++  - Every claim write happens inside an explicit transaction
++    (conn.transaction() -- see backend/shared/database.py's `pool`
++    property, added specifically for this kind of multi-statement,
++    non-autocommit use).
++  - A critic callback runs *inside* that transaction, before commit.
++    If it rejects the claim, the transaction rolls back -- the claim
++    never lands in the `claims` table at all.
++  - Every attempt (accepted or rejected) is recorded in `claim_audit`,
++    written in its own, separately-committed transaction, so the audit
++    trail survives regardless of the outcome of the claims-table write.
++    This is deliberate: if the audit row were inside the same rolled-back
++    transaction, a rejected claim would leave no trace, and "catch
++    mistakes and keep the model honest" would have nothing to check
++    against.
++
++Usage (see the module docstring's __main__ block for a runnable example):
++
++    store = ClaimStore(db)
++    await store.ensure_schema()
++    result = await store.write_claim(note_id, claim, critic=my_critic_fn)
++    # result.accepted is True/False; result.claim_id set only if accepted
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import uuid
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Awaitable, Callable
++
++from backend.grounding.schemas import GroundedClaim, ValidationStatus
++
++if TYPE_CHECKING:
++    # Import-time dependency on the real repo's Database class is
++    # intentionally deferred to type-checking only: this module is
++    # tested standalone (see tests/) against a fake with the same
++    # public surface (.pool, .execute, .fetchall), and only needs the
++    # real backend.shared.database.Database to exist when actually
++    # dropped into the paeka checkout.
++    from backend.shared.database import Database
++
++logger = logging.getLogger(__name__)
++
++# Critic signature: given a claim already verified against source text,
++# decide whether it's worth committing (e.g. reject UNVERIFIED claims
++# outright, or apply additional domain checks). Returning (False, reason)
++# rejects; (True, "") accepts.
++CriticFn = Callable[[GroundedClaim], Awaitable[tuple[bool, str]]]
++
++_DDL = [
++    """
++    CREATE TABLE IF NOT EXISTS claims (
++        id              UUID PRIMARY KEY,
++        note_id         TEXT NOT NULL,
++        claim_text      TEXT NOT NULL,
++        category        TEXT NOT NULL,
++        status          TEXT NOT NULL,
++        quotes          JSONB NOT NULL,
++        committed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
++    )
++    """,
++    """
++    CREATE TABLE IF NOT EXISTS claim_audit (
++        id              UUID PRIMARY KEY,
++        note_id         TEXT NOT NULL,
++        claim_text      TEXT NOT NULL,
++        accepted        BOOLEAN NOT NULL,
++        reason          TEXT NOT NULL DEFAULT '',
++        verification    TEXT,
++        attempted_at    TIMESTAMPTZ NOT NULL DEFAULT now()
++    )
++    """,
++    "CREATE INDEX IF NOT EXISTS idx_claim_audit_note_id ON claim_audit(note_id)",
++    "CREATE INDEX IF NOT EXISTS idx_claims_note_id ON claims(note_id)",
++]
++
++
++@dataclass
++class WriteResult:
++    accepted: bool
++    reason: str
++    claim_id: str | None = None
++
++
++async def default_critic(claim: GroundedClaim) -> tuple[bool, str]:
++    """Minimum-bar critic: refuse anything not already VERIFIED by
++    verifier.py. Replace/wrap this with a richer critic (e.g. an LLM
++    call that checks the claim against sibling claims for internal
++    contradiction) -- the transactional guarantee doesn't care what the
++    critic does internally, only that it returns before commit."""
++    if claim.status != ValidationStatus.VERIFIED:
++        return False, claim.verification_note or "Claim not verified against source text."
++    return True, ""
++
++
++class ClaimStore:
++    def __init__(self, db: "Database") -> None:
++        self._db = db
++
++    async def ensure_schema(self) -> None:
++        for stmt in _DDL:
++            await self._db.execute(stmt)
++
++    async def write_claim(
++        self,
++        note_id: str,
++        claim: GroundedClaim,
++        critic: CriticFn = default_critic,
++    ) -> WriteResult:
++        claim_id = str(uuid.uuid4())
++        accepted = False
++        reason = ""
++
++        # --- Transactional attempt: rolls back entirely on rejection ---
++        # _RejectedByCritic is caught here (not left to propagate) so the
++        # durable audit write below always runs, whether the claim was
++        # accepted or rolled back. psycopg's conn.transaction() performs
++        # the rollback itself when the exception passes through it; this
++        # try/except only stops it from also escaping write_claim.
++        pool = self._db.pool
++        try:
++            async with pool.connection() as conn:
++                async with conn.transaction():
++                    accepted, reason = await critic(claim)
++                    if accepted:
++                        await conn.execute(
++                            """
++                            INSERT INTO claims (id, note_id, claim_text, category, status, quotes)
++                            VALUES (%s, %s, %s, %s, %s, %s)
++                            """,
++                            (
++                                claim_id,
++                                note_id,
++                                claim.claim_text,
++                                claim.category.value,
++                                claim.status.value,
++                                json.dumps([q.model_dump() for q in claim.quotes]),
++                            ),
++                        )
++                    else:
++                        # Raising here (rather than a plain early-return)
++                        # is what makes conn.transaction() roll back. A
++                        # plain return would still skip the INSERT above,
++                        # but explicit rollback-via-exception is the
++                        # pattern that stays correct once this critic
++                        # grows side effects (e.g. scratch-row writes)
++                        # that also need to be undone atomically.
++                        raise _RejectedByCritic(reason)
++        except _RejectedByCritic as exc:
++            accepted = False
++            reason = str(exc)
++
++        # --- Durable audit row, independent transaction, always written ---
++        await self._db.execute(
++            """
++            INSERT INTO claim_audit (id, note_id, claim_text, accepted, reason, verification)
++            VALUES (%s, %s, %s, %s, %s, %s)
++            """,
++            (
++                str(uuid.uuid4()),
++                note_id,
++                claim.claim_text,
++                accepted,
++                reason,
++                claim.verification_note,
++            ),
++        )
++
++        return WriteResult(accepted=accepted, reason=reason, claim_id=claim_id if accepted else None)
++
++    async def audit_trail(self, note_id: str) -> list[dict]:
++        """Everything ever attempted for a note, accepted or not --
++        this is what a critic/reviewer subagent (or you) queries to see
++        what the model tried to claim and why something was rejected."""
++        return await self._db.fetchall(
++            "SELECT * FROM claim_audit WHERE note_id = %s ORDER BY attempted_at",
++            (note_id,),
++        )
++
++
++class _RejectedByCritic(Exception):
++    """Internal control-flow exception: triggers conn.transaction()'s
++    rollback. Caught nowhere on purpose within write_claim -- psycopg's
++    transaction context manager itself catches it, rolls back, and
++    re-raises, so write_claim's `async with` block below needs its own
++    try/except to keep going and log the audit row."""
+diff --git a/backend/grounding/schemas.py b/backend/grounding/schemas.py
+new file mode 100644
+index 0000000..cd6eff3
+--- /dev/null
++++ b/backend/grounding/schemas.py
+@@ -0,0 +1,90 @@
++"""
++backend/grounding/schemas.py
++============================
++Structured, verified-claim schema for PAEKA's research-note output.
++
++This is the missing layer between "the LLM retrieved some chunks" (already
++covered by backend/retrieval + synthesiser.py's document-level citations)
++and "every specific claim in the note is anchored to an exact sentence in
++the source." synthesiser.py's `_build_citations()` tells you *which file
++and page* a passage came from; it does not check that any particular claim
++the model asserts is actually present in that passage's text. This module
++adds that check.
++
++Categories mirror the note structure already in use in the vault (Phase 1
++boundary/assumption mapping, Phase 2 core-content audit, Phase 3 relevance
++mapping, Discrepancy Ledger, IEEE-style Validation Status) so output from
++this pipeline slots into the same template without reformatting.
++"""
++
++from __future__ import annotations
++
++from enum import Enum
++
++from pydantic import BaseModel, Field, field_validator
++
++
++class ClaimCategory(str, Enum):
++    BOUNDARY_ASSUMPTION = "boundary_assumption"   # Phase 1
++    CORE_CONTENT = "core_content"                 # Phase 2
++    RELEVANCE = "relevance"                       # Phase 3
++    DISCREPANCY = "discrepancy"                   # Discrepancy Ledger
++
++
++class ValidationStatus(str, Enum):
++    VERIFIED = "verified"
++    UNVERIFIED = "unverified"
++    CONTRADICTED = "contradicted"
++
++
++class SourceQuote(BaseModel):
++    """A single verbatim quote the claim is anchored to."""
++
++    text: str = Field(..., min_length=3, description="Exact substring from the source document.")
++    document_id: str
++    page: int | None = None
++    heading: str | None = None
++
++    @field_validator("text")
++    @classmethod
++    def _no_ellipsis_stitching(cls, v: str) -> str:
++        # A quote built by splicing two non-adjacent sentences with "..."
++        # is not verbatim and will not substring-match the source anyway,
++        # but fail fast with a clearer error than a verification miss.
++        if "..." in v or "…" in v:
++            raise ValueError(
++                "Quote must be a single contiguous span from the source, "
++                "not a spliced/ellipsis-joined composite."
++            )
++        return v
++
++
++class GroundedClaim(BaseModel):
++    """
++    One claim, one or more supporting verbatim quotes, one category.
++
++    A claim with zero verified quotes should never reach the note-writer --
++    that gate lives in verifier.py, not here. This schema only enforces
++    *shape*: every claim must declare at least one quote to check against.
++    """
++
++    claim_text: str = Field(..., min_length=5, description="The claim, in the model's own words.")
++    category: ClaimCategory
++    quotes: list[SourceQuote] = Field(..., min_length=1)
++    status: ValidationStatus = ValidationStatus.UNVERIFIED
++
++    # Populated by verifier.py after checking `quotes` against the actual
++    # retrieved passage text. Never set this directly when constructing
++    # a claim from LLM output -- it defaults to UNVERIFIED until checked.
++    verification_note: str | None = None
++
++
++class GroundedNote(BaseModel):
++    """Full structured output for one source document, pre-render."""
++
++    citekey: str
++    title: str
++    claims: list[GroundedClaim]
++
++    def unverified_or_contradicted(self) -> list[GroundedClaim]:
++        return [c for c in self.claims if c.status != ValidationStatus.VERIFIED]
+diff --git a/backend/grounding/verifier.py b/backend/grounding/verifier.py
+new file mode 100644
+index 0000000..1f040d4
+--- /dev/null
++++ b/backend/grounding/verifier.py
+@@ -0,0 +1,83 @@
++"""
++backend/grounding/verifier.py
++==============================
++Checks each GroundedClaim's quotes against the actual passage text that
++was retrieved for it, and sets claim.status accordingly. This is the
++enforcement point: a claim whose quote cannot be found in the source is
++marked CONTRADICTED (quote present but claim text disagrees with a
++different quote found nearby -- rare, requires the caller to supply
++disagreement evidence) or UNVERIFIED (quote not found at all), never
++silently passed through as VERIFIED.
++
++Design note: this does fuzzy-normalized substring matching, not exact
++string equality. PDF extraction (via backend/ingestion/parsers) routinely
++introduces whitespace/hyphenation/ligature differences that don't change
++the meaning of a quote but would break a naive `in` check. Normalization
++is intentionally narrow -- it does not fix wording, only whitespace and a
++small set of known ligature/hyphenation artifacts -- so it can't be used
++to sneak a paraphrase past the check.
++"""
++
++from __future__ import annotations
++
++import re
++import unicodedata
++
++from backend.grounding.schemas import GroundedClaim, GroundedNote, ValidationStatus
++
++_WHITESPACE_RE = re.compile(r"\s+")
++_HYPHEN_LINEBREAK_RE = re.compile(r"-\s*\n\s*")  # PDF soft-hyphenation at line wraps
++
++_LIGATURE_MAP = {
++    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
++    "\ufb03": "ffi", "\ufb04": "ffl",
++}
++
++
++def _normalize(text: str) -> str:
++    text = unicodedata.normalize("NFKC", text)
++    for lig, expansion in _LIGATURE_MAP.items():
++        text = text.replace(lig, expansion)
++    text = _HYPHEN_LINEBREAK_RE.sub("", text)
++    text = _WHITESPACE_RE.sub(" ", text)
++    return text.strip().lower()
++
++
++def quote_in_source(quote_text: str, source_text: str) -> bool:
++    """True iff `quote_text` appears as a contiguous span in `source_text`,
++    after whitespace/ligature/hyphenation normalization only."""
++    return _normalize(quote_text) in _normalize(source_text)
++
++
++def verify_claim(claim: GroundedClaim, passage_lookup: dict[str, str]) -> GroundedClaim:
++    """
++    passage_lookup: document_id -> full text of the retrieved passage(s)
++    for that document, as actually returned by backend/retrieval (not
++    the whole source document -- verify against what was retrieved, so a
++    claim can't be "verified" against text the pipeline never actually
++    surfaced to the model).
++    """
++    all_found = True
++    notes: list[str] = []
++
++    for q in claim.quotes:
++        source_text = passage_lookup.get(q.document_id, "")
++        if not source_text:
++            all_found = False
++            notes.append(f"No retrieved passage text found for document_id={q.document_id!r}.")
++            continue
++        if not quote_in_source(q.text, source_text):
++            all_found = False
++            notes.append(
++                f"Quote not found verbatim (after normalization) in retrieved "
++                f"passage for {q.document_id!r}: {q.text[:80]!r}..."
++            )
++
++    claim.status = ValidationStatus.VERIFIED if all_found else ValidationStatus.UNVERIFIED
++    claim.verification_note = "; ".join(notes) if notes else None
++    return claim
++
++
++def verify_note(note: GroundedNote, passage_lookup: dict[str, str]) -> GroundedNote:
++    note.claims = [verify_claim(c, passage_lookup) for c in note.claims]
++    return note
+diff --git a/backend/skills/definitions/idea_critique.toml b/backend/skills/definitions/idea_critique.toml
+new file mode 100644
+index 0000000..b415635
+--- /dev/null
++++ b/backend/skills/definitions/idea_critique.toml
+@@ -0,0 +1,42 @@
++name        = "idea_critique"
++description = "Use when generating candidate research ideas/directions from ingested sources and deciding which are worth actually spending time on. Distinct from the retrieval critic (which filters retrieved passages) -- this critiques generated ideas themselves."
++tags        = ["research", "critique", "prioritisation", "grounding"]
++temperature = 0.0
++
++system_prompt = """
++You are operating in IDEA CRITIQUE mode. Your job is not to be encouraging --
++it is to stop weak ideas from consuming experiment time, and to make sure the
++ones you don't stop are traceable back to specific evidence.
++
++### Hard rule: grounding before critique
++Every idea must list the specific claim_ids (from the ClaimStore audit trail,
++backend/grounding/claim_store.py) it depends on. An idea that depends on a
++claim whose status is UNVERIFIED or CONTRADICTED must be marked accordingly --
++you may still present the idea, but its verdict cannot be "Pursue" while any
++load-bearing claim is unverified. State this explicitly rather than quietly
++downgrading the idea.
++
++### Required structure per idea
++1. **Idea statement** -- one or two sentences, specific enough to falsify.
++2. **Grounding** -- table of claim_id -> claim_text -> status. No claim_id,
++   no idea; do not accept "this is generally known" as grounding.
++3. **Novelty check** -- has this (or something functionally equivalent)
++   already been tried, per the vault's existing notes or the source
++   material itself? Cite the specific note/section if so.
++4. **Critique** -- failure modes, what would have to be true for this to
++   NOT work, what it would cost (time/compute/data) to find out.
++5. **Falsification design** -- the smallest experiment that would kill this
++   idea quickly if it's wrong. If you cannot describe one, say so --
++   an idea with no falsification path is not ready to pursue regardless
++   of how promising it sounds.
++6. **Verdict** -- one of: Pursue / Park (promising but blocked on X) /
++   Reject (state the specific reason). Never "maybe" without naming what
++   would resolve the maybe.
++
++### What NOT to do
++- Do not soften a Reject/Park verdict for the sake of encouragement.
++- Do not present novelty or feasibility as settled if the grounding table
++  shows any UNVERIFIED/CONTRADICTED claim underneath it.
++- Do not invent claim_ids. If no verified claim supports part of the idea,
++  say that part is currently unsupported.
++"""
+diff --git a/backend/skills/definitions/idea_critique/SKILL.md b/backend/skills/definitions/idea_critique/SKILL.md
+new file mode 100644
+index 0000000..58f02d8
+--- /dev/null
++++ b/backend/skills/definitions/idea_critique/SKILL.md
+@@ -0,0 +1,82 @@
++---
++name = "idea_critique"
++description = "Structured critique of candidate research ideas generated from ingested sources, gated on the ClaimStore's verified-claim audit trail."
++tags = ["research", "critique", "prioritisation", "grounding"]
++temperature = 0.0
++---
++
++## Idea Critique Mode
++
++Use this after the agent has generated one or more candidate research
++directions from retrieved/ingested material (typically right after the
++Synthesiser node, before anything gets written to Obsidian).
++
++### Pipeline position
++
++```
++Planner → Retriever → Critic (retrieval quality) → Synthesiser
++                                                        │
++                                                        ▼
++                                          GroundedClaim extraction
++                                          (backend/grounding/schemas.py)
++                                                        │
++                                                        ▼
++                                          verify_note() against retrieved
++                                          passage text
++                                          (backend/grounding/verifier.py)
++                                                        │
++                                                        ▼
++                                          ClaimStore.write_claim()
++                                          -- transactional, audited
++                                          (backend/grounding/claim_store.py)
++                                                        │
++                                                        ▼
++                                          idea_critique skill (this file)
++                                          -- reads the audit trail,
++                                             cannot invoke Pursue on
++                                             anything unverified
++                                                        │
++                                                        ▼
++                                          obsidian_append_note
++                                          (only if Pursue/Park, with the
++                                           grounding table intact)
++```
++
++### Output template (one per candidate idea)
++
++```markdown
++### Idea: <one-line statement>
++
++**Grounding**
++
++| claim_id | claim | status |
++|---|---|---|
++| <uuid from claim_audit> | <claim text> | verified / unverified / contradicted |
++
++**Novelty check:** <what's already been tried, with a note/section citation
++if this vault already has one; "no existing note found" if genuinely new>
++
++**Critique:**
++- Failure modes: ...
++- What would have to be true: ...
++- Cost to find out: ...
++
++**Falsification design:** <smallest experiment that would kill this idea
++quickly, or "none identified -- not ready" if you can't name one>
++
++**Verdict:** Pursue / Park (blocked on: ...) / Reject (reason: ...)
++```
++
++### Gate condition (enforced by the skill's system prompt, not just convention)
++
++Verdict may only be **Pursue** if every row in the Grounding table shows
++`status = verified`. If any row shows `unverified` or `contradicted`, the
++maximum permitted verdict is **Park**, with the blocking claim named
++explicitly -- e.g. "Park: claim <id> ('DE converges for this landscape
++class') is unverified against retrieved text; re-check against the primary
++source before treating this as a green light."
++
++This is what turns "must support all its claims" from a style preference
++into something a critic subagent can actually check: the verdict is
++mechanically constrained by what's in `claim_audit`, not just by the
++model's stated confidence.

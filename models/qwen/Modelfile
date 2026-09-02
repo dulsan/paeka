@@ -20,7 +20,7 @@
 FROM ./Qwen3.5-9B-Q4_K_M.gguf
 
 # Context window (must match --ctx-size used previously with llama-server)
-PARAMETER num_ctx 8192
+PARAMETER num_ctx 32768
 
 # GPU layers - 99 offloads all layers to the ADA 2000's VRAM
 PARAMETER num_gpu 99

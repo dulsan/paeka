@@ -67,3 +67,4 @@ bin/*
 
 # Environment files - never commit secrets
 .env
+database/
